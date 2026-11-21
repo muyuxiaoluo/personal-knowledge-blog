@@ -13,6 +13,7 @@ const pageStyleLayers = {
   "notes-final.css": "notes", "avatar-settings.css": "avatar",
   "note-editor.css": "editor", "focus-tools.css": "focus",
   "work-observer.css": "observer", "global-planning.css": "planning",
+  "asaba-shell.css": "asaba",
 };
 const isUnregisteredStyle = (value) => /\/styles\/.*\.css$/.test(value) && !pageStyleLayers[path.basename(value)];
 

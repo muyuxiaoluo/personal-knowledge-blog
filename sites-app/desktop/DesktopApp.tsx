@@ -69,6 +69,9 @@ import { useConfirmDialog } from "./DesktopControls";
 const DesktopWorkbench = lazy(async () => ({
   default: (await import("./DesktopWorkbench")).DesktopWorkbench,
 }));
+const AsabaShell = lazy(async () => ({
+  default: (await import("./v2/AsabaShell")).AsabaShell,
+}));
 
 const defaultServerUrl = "https://mind.47-108-88-117.sslip.io";
 const quickCaptureShortcut = "CommandOrControl+Shift+Space";
@@ -231,6 +234,7 @@ export function DesktopApp() {
   const [runtime, setRuntime] = useState<DesktopRuntime | null>(null);
   const [startupError, setStartupError] = useState("");
   const [showAccount, setShowAccount] = useState(false);
+  const [legacyMode, setLegacyMode] = useState(false);
   const [lastSyncAccount, setLastSyncAccount] = useState(() => {
     const savedUsername = localStorage.getItem("mind-garden.username");
     const savedServer = localStorage.getItem("mind-garden.server-url");
@@ -856,9 +860,17 @@ export function DesktopApp() {
     <div className="desktop-app">
       {notice.text && notice.tone !== "quiet" && <div role="status" className="floating-system-alert system-alert visible"><i className={notice.tone} /><span>{notice.text}</span><Button variant="ghost" size="small" iconOnly aria-label="关闭提示" onClick={() => setNotice({ tone: "quiet", text: "" })}>×</Button></div>}
 
-      <Suspense fallback={<main className="desktop-startup"><span>个人工作台</span><h1>正在整理桌面</h1></main>}>
+      <Suspense fallback={<main className="desktop-startup"><span>浅羽中枢</span><h1>正在整理桌面</h1></main>}>
       <DesktopThemeProvider themeId={themeId}>
-        <DesktopWorkbench
+        {legacyMode ? (
+          <>
+            <div className="asaba-v2-legacy-bar">
+              <span>当前处于传统完整工作台（仅用于临时访问财务/手环等旧模块）</span>
+              <Button size="small" variant="primary" onClick={() => setLegacyMode(false)}>
+                返回浅羽极简中枢
+              </Button>
+            </div>
+            <DesktopWorkbench
         repository={runtime.articleRepository}
         attachmentRepository={runtime.attachmentRepository}
         projectRepository={runtime.projectRepository}
@@ -918,6 +930,39 @@ export function DesktopApp() {
           setMutationRevision((value) => value + 1);
         }}
         />
+          </>
+        ) : (
+          <AsabaShell
+            articleRepository={runtime.articleRepository}
+            projectRepository={runtime.projectRepository}
+            dashboardRepository={runtime.dashboardRepository}
+            healthRepository={runtime.healthRepository}
+            displayName={displayName}
+            quickLinks={quickLinks}
+            dataRevision={revision}
+            backingUp={backingUp}
+            accountDock={
+              <AccountDock
+                session={session}
+                pendingCount={pendingCount}
+                syncing={syncing}
+                onSync={() => void syncNow()}
+                onAccount={() => setShowAccount(true)}
+              />
+            }
+            onRepositoryChange={() => {
+              void updatePendingCount();
+              setMutationRevision((value) => value + 1);
+            }}
+            onSaveQuickLinks={async (links) => {
+              setQuickLinks(links);
+              await runtime.preferencesRepository.saveQuickLinks(links);
+            }}
+            onCreateBackup={() => void createBackup()}
+            onRestoreBackup={() => void restoreLatestBackup()}
+            onOpenLegacyWorkbench={() => setLegacyMode(true)}
+          />
+        )}
       </DesktopThemeProvider>
       </Suspense>
 
