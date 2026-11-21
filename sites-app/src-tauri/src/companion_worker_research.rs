@@ -1,9 +1,9 @@
 use super::{update, Job};
-use crate::deepseek_api::{
-    api_client, deepseek_api_key, ensure_success, map_transport_error, summarize_asaba_research,
+use crate::{
+    asaba_web_search::{public_url, request, Page, Search},
+    deepseek_api::{api_client, deepseek_api_key, summarize_asaba_research},
 };
-use reqwest::Client;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use url::Url;
@@ -33,27 +33,6 @@ struct Source {
     attempted: bool,
     #[serde(default)]
     official_rank: u8,
-}
-
-#[derive(Deserialize)]
-struct Hit {
-    url: String,
-    title: String,
-    snippet: Option<String>,
-    summary: Option<String>,
-    date: Option<String>,
-    #[serde(default)]
-    authority: Option<i32>,
-}
-
-#[derive(Deserialize)]
-struct Search {
-    results: Vec<Hit>,
-}
-
-#[derive(Deserialize)]
-struct Page {
-    content: String,
 }
 
 pub(super) fn validate(input: &Research) -> Result<(), String> {
@@ -86,59 +65,6 @@ impl Research {
         self.searched.clear();
         self.sources.clear();
     }
-}
-
-fn public_url(value: &str) -> Option<String> {
-    let mut url = Url::parse(value).ok()?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return None;
-    }
-    match url.host()? {
-        url::Host::Domain(host)
-            if host.contains('.') && !host.ends_with(".local") && !host.ends_with(".localhost") => {
-        }
-        _ => return None,
-    }
-    url.set_fragment(None);
-    Some(url.into())
-}
-
-async fn request<T: DeserializeOwned>(
-    client: &Client,
-    key: &str,
-    endpoint: &str,
-    input: Value,
-) -> Result<Option<T>, String> {
-    let response = client
-        .post(format!("https://api.deepseek.com/v1/tools/{endpoint}"))
-        .bearer_auth(key)
-        .json(&input)
-        .send()
-        .await
-        .map_err(map_transport_error)?;
-    let status = response.status();
-    if endpoint == "fetch" && matches!(status.as_u16(), 403 | 404 | 408 | 504) {
-        return Ok(None);
-    }
-    let mut response = response;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(map_transport_error)? {
-        if bytes.len() + chunk.len() > 2 * 1024 * 1024 {
-            return if endpoint == "fetch" {
-                Ok(None)
-            } else {
-                Err("检索结果过长。".into())
-            };
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    ensure_success(status, "联网调研", &String::from_utf8_lossy(&bytes))?;
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|_| "DeepSeek 返回的网页数据无法解析。".into())
 }
 
 fn checkpoint(

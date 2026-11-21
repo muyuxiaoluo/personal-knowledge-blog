@@ -1,0 +1,1307 @@
+use crate::{asaba_profile, asaba_web_search, companion_codex::clip, companion_worker};
+use chrono::{Days, Local, TimeZone};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::{sqlite::SqliteConnectOptions, Connection, Row, SqliteConnection};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tauri::Manager;
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum PersistedRef {
+    Project { id: String },
+    Task { id: String },
+    Note { id: String },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(
+    tag = "mode",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(crate) enum ProjectChange {
+    NewProject {
+        project_title: String,
+        outcome: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_title: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        milestones: Vec<String>,
+    },
+    AddAction {
+        project_id: String,
+        action_title: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum ActionPlan {
+    Project {
+        change: ProjectChange,
+        expected_project_updated_at: Option<String>,
+    },
+    SaveNote {
+        title: String,
+        markdown: String,
+        sources: Vec<String>,
+    },
+    Worker {
+        title: String,
+        repository: String,
+        task_brief: String,
+        project_id: Option<String>,
+        base: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum ActionCard {
+    ProjectProposal {
+        id: String,
+        title: String,
+        summary: String,
+        payload: ProjectChange,
+        confirmed: bool,
+    },
+    NoteProposal {
+        id: String,
+        title: String,
+        markdown: String,
+        confirmed: bool,
+    },
+    CuratedPicks {
+        id: String,
+        badge: String,
+        items: Vec<Pick>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        note_content_to_save: Option<String>,
+        confirmed: bool,
+    },
+    WorkerDispatch {
+        id: String,
+        title: String,
+        repository: String,
+        task_brief: String,
+        confirmed: bool,
+    },
+    WorkerResult {
+        job_id: String,
+        summary: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        diff_preview: Option<String>,
+        applied: bool,
+    },
+}
+
+impl ActionCard {
+    pub(super) fn id(&self) -> &str {
+        match self {
+            Self::ProjectProposal { id, .. }
+            | Self::NoteProposal { id, .. }
+            | Self::CuratedPicks { id, .. }
+            | Self::WorkerDispatch { id, .. } => id,
+            Self::WorkerResult { job_id, .. } => job_id,
+        }
+    }
+
+    pub(super) fn confirmed(&self) -> bool {
+        match self {
+            Self::ProjectProposal { confirmed, .. }
+            | Self::NoteProposal { confirmed, .. }
+            | Self::CuratedPicks { confirmed, .. }
+            | Self::WorkerDispatch { confirmed, .. } => *confirmed,
+            Self::WorkerResult { .. } => false,
+        }
+    }
+
+    pub(super) fn confirm(&mut self, plan: &ActionPlan) {
+        match (self, plan) {
+            (
+                Self::ProjectProposal {
+                    title,
+                    summary,
+                    payload,
+                    confirmed,
+                    ..
+                },
+                ActionPlan::Project { change, .. },
+            ) => {
+                let (new_title, new_summary) = change.preview();
+                *title = new_title.into();
+                *summary = new_summary.into();
+                *payload = change.clone();
+                *confirmed = true;
+            }
+            (
+                Self::NoteProposal {
+                    title,
+                    markdown,
+                    confirmed,
+                    ..
+                },
+                ActionPlan::SaveNote {
+                    title: edited_title,
+                    markdown: edited,
+                    ..
+                },
+            ) => {
+                *title = edited_title.clone();
+                *markdown = edited.clone();
+                *confirmed = true;
+            }
+            (
+                Self::CuratedPicks {
+                    note_content_to_save,
+                    confirmed,
+                    ..
+                },
+                ActionPlan::SaveNote { markdown, .. },
+            ) => {
+                *note_content_to_save = Some(markdown.clone());
+                *confirmed = true;
+            }
+            (
+                Self::WorkerDispatch {
+                    task_brief,
+                    confirmed,
+                    ..
+                },
+                ActionPlan::Worker {
+                    task_brief: edited, ..
+                },
+            ) => {
+                *task_brief = edited.clone();
+                *confirmed = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl ProjectChange {
+    fn preview(&self) -> (&str, &str) {
+        match self {
+            Self::NewProject {
+                project_title,
+                outcome,
+                ..
+            } => (project_title, outcome),
+            Self::AddAction { action_title, .. } => (action_title, "为已有项目新增行动"),
+        }
+    }
+
+    fn normalized(self) -> Result<Self, String> {
+        Ok(match self {
+            Self::NewProject {
+                project_title,
+                outcome,
+                action_title,
+                milestones,
+            } => {
+                if milestones.len() > 8 {
+                    return Err("最多可添加八个阶段。".into());
+                }
+                Self::NewProject {
+                    project_title: checked(project_title, 160)?,
+                    outcome: checked(outcome, 1200)?,
+                    action_title: action_title.map(|value| checked(value, 160)).transpose()?,
+                    milestones: milestones
+                        .into_iter()
+                        .map(|value| checked(value, 160))
+                        .collect::<Result<_, _>>()?,
+                }
+            }
+            Self::AddAction {
+                project_id,
+                action_title,
+            } => Self::AddAction {
+                project_id: checked(project_id, 300)?,
+                action_title: checked(action_title, 160)?,
+            },
+        })
+    }
+}
+
+impl ActionPlan {
+    pub(super) fn persisted_ref(&self, id: &str) -> Option<PersistedRef> {
+        match self {
+            Self::Project {
+                change: ProjectChange::NewProject { .. },
+                ..
+            } => Some(PersistedRef::Project {
+                id: format!("project-asaba-{id}"),
+            }),
+            Self::Project {
+                change: ProjectChange::AddAction { .. },
+                ..
+            } => Some(PersistedRef::Task {
+                id: format!("task-asaba-{id}"),
+            }),
+            Self::SaveNote { .. } => Some(PersistedRef::Note {
+                id: format!("notes/asaba-{id}"),
+            }),
+            Self::Worker { .. } => None,
+        }
+    }
+
+    fn card(&self) -> ActionCard {
+        let id = Uuid::new_v4().to_string();
+        match self {
+            Self::Project { change, .. } => {
+                let (title, summary) = change.preview();
+                ActionCard::ProjectProposal {
+                    id,
+                    title: title.into(),
+                    summary: summary.into(),
+                    payload: change.clone(),
+                    confirmed: false,
+                }
+            }
+            Self::SaveNote {
+                title, markdown, ..
+            } => ActionCard::NoteProposal {
+                id,
+                title: title.clone(),
+                markdown: markdown.clone(),
+                confirmed: false,
+            },
+            Self::Worker {
+                title,
+                repository,
+                task_brief,
+                ..
+            } => ActionCard::WorkerDispatch {
+                id,
+                title: title.clone(),
+                repository: repository.clone(),
+                task_brief: task_brief.clone(),
+                confirmed: false,
+            },
+        }
+    }
+
+    pub(super) fn edited(&self, patch: Option<Value>) -> Result<Self, String> {
+        let Some(patch) = patch else {
+            return Ok(self.clone());
+        };
+        let edits = patch.as_object().ok_or("编辑内容必须是对象。")?;
+        let mut draft = serde_json::to_value(self).map_err(|_| "无法编码动作。")?;
+        let (target, allowed) = match self {
+            Self::Project {
+                change: ProjectChange::NewProject { .. },
+                ..
+            } => (
+                &mut draft["change"],
+                &["projectTitle", "outcome", "actionTitle", "milestones"][..],
+            ),
+            Self::Project {
+                change: ProjectChange::AddAction { .. },
+                ..
+            } => (&mut draft["change"], &["actionTitle"][..]),
+            Self::SaveNote { .. } => (&mut draft, &["title", "markdown"][..]),
+            Self::Worker { .. } => (&mut draft, &["taskBrief"][..]),
+        };
+        for (name, value) in edits {
+            if !allowed.contains(&name.as_str()) {
+                return Err("待确认动作的类型和目标已锁定。".into());
+            }
+            target[name] = value.clone();
+        }
+        decode::<Self>(draft)?.normalized()
+    }
+
+    pub(super) async fn revalidate(&self, app: &tauri::AppHandle) -> Result<(), String> {
+        if let Self::Project {
+            change: ProjectChange::AddAction { project_id, .. },
+            expected_project_updated_at: Some(expected),
+        } = self
+        {
+            if project_revision(&database_path(app)?, project_id).await? != *expected {
+                return Err("项目已变化，请重新生成建议。".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn normalized(self) -> Result<Self, String> {
+        Ok(match self {
+            Self::Project {
+                change,
+                expected_project_updated_at,
+            } => Self::Project {
+                change: change.normalized()?,
+                expected_project_updated_at,
+            },
+            Self::SaveNote {
+                title,
+                markdown,
+                sources,
+            } => Self::SaveNote {
+                title: checked(title, 160)?,
+                markdown: checked(markdown, 4000)?,
+                sources,
+            },
+            Self::Worker {
+                title,
+                repository,
+                task_brief,
+                project_id,
+                base,
+            } => Self::Worker {
+                title: checked(title, 100)?,
+                repository,
+                task_brief: checked(task_brief, 4000)?,
+                project_id,
+                base,
+            },
+        })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Pick {
+    title: String,
+    reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    price_or_tag: Option<String>,
+    url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Picks {
+    badge: Option<String>,
+    items: Vec<Pick>,
+    note_content_to_save: Option<String>,
+}
+
+impl Picks {
+    fn present(self, searched: &HashSet<String>) -> Result<ToolOutput, String> {
+        if !(1..=3).contains(&self.items.len()) {
+            return Err("精选需要一至三条来源。".into());
+        }
+        let mut seen = HashSet::new();
+        let mut items = Vec::new();
+        for pick in self.items {
+            let url = asaba_web_search::public_url(&pick.url)
+                .filter(|url| searched.contains(url) && seen.insert(url.clone()))
+                .ok_or("精选链接必须来自本轮搜索结果，且不得重复。")?;
+            items.push(Pick {
+                title: checked(pick.title, 160)?,
+                reason: checked(pick.reason, 300)?,
+                price_or_tag: pick
+                    .price_or_tag
+                    .map(|value| checked(value, 100))
+                    .transpose()?,
+                url,
+            });
+        }
+        let note_content_to_save = self
+            .note_content_to_save
+            .map(|value| checked(value, 4000))
+            .transpose()?;
+        let badge = self
+            .badge
+            .map(|value| checked(value, 80))
+            .transpose()?
+            .unwrap_or_else(|| "精选".into());
+        let plan = note_content_to_save
+            .as_ref()
+            .map(|markdown| ActionPlan::SaveNote {
+                title: badge.clone(),
+                markdown: markdown.clone(),
+                sources: items.iter().map(|item| item.url.clone()).collect(),
+            });
+        Ok(ToolOutput::card(
+            ActionCard::CuratedPicks {
+                id: Uuid::new_v4().to_string(),
+                badge,
+                items,
+                note_content_to_save,
+                confirmed: false,
+            },
+            plan,
+        ))
+    }
+}
+
+pub(super) struct ToolOutput {
+    pub(super) value: Value,
+    pub(super) card: Option<(ActionCard, Option<ActionPlan>)>,
+}
+
+impl ToolOutput {
+    pub(super) fn card(card: ActionCard, plan: Option<ActionPlan>) -> Self {
+        Self {
+            value: json!({"cardId":card.id(),"status":if plan.is_some() { "awaiting_confirmation" } else { "presented" }}),
+            card: Some((card, plan)),
+        }
+    }
+
+    fn proposal(plan: ActionPlan) -> Self {
+        Self::card(plan.card(), Some(plan))
+    }
+}
+
+fn decode<T: DeserializeOwned>(value: Value) -> Result<T, String> {
+    serde_json::from_value(value).map_err(|_| "工具参数的字段或类型不正确。".into())
+}
+
+fn checked(value: String, limit: usize) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().count() > limit {
+        return Err(format!("文本应为 1 到 {limit} 个字符。"));
+    }
+    Ok(value.into())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProjectsInput {
+    project_id: Option<String>,
+    query: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchInput {
+    query: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AttachmentInput {
+    attachment_id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoteInput {
+    title: String,
+    markdown: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WorkerInput {
+    title: String,
+    repository: Option<String>,
+    project_id: Option<String>,
+    task_brief: String,
+}
+
+fn function(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({"type":"function","function":{"name":name,"description":description,"parameters":{
+        "type":"object","properties":properties,"required":required,"additionalProperties":false
+    }}})
+}
+
+pub(super) fn tool_definitions() -> Vec<Value> {
+    let string = json!({"type":"string"});
+    vec![
+        function("read_user_profile", "只读个人档案。", json!({}), &[]),
+        function("query_projects", "查活跃项目、阶段、下一步行动、等待和近期日志。可按项目 ID 或关键词缩小范围。", json!({"projectId":string,"query":string}), &[]),
+        function("search_notes", "按关键词检索本地笔记与文章。", json!({"query":string}), &["query"]),
+        function("read_ambient_sensors", "只读天气、近七天健康、今日专注及 AI 资讯缓存。", json!({}), &[]),
+        function("web_search", "搜索公开网页。使用公开关键词，避免向搜索服务提交私人档案、笔记或文件内容。", json!({"query":string}), &["query"]),
+        function("read_local_file", "读取本轮明确附带文件的正文。使用附件 ID。", json!({"attachmentId":string}), &["attachmentId"]),
+        function("save_note", "生成待用户确认的笔记保存卡。", json!({"title":string,"markdown":string}), &["title","markdown"]),
+        function("propose_project_change", "生成待确认建议。new_project 需要 projectTitle 和 outcome。add_action 需要 projectId 和 actionTitle。",
+            json!({"mode":{"type":"string","enum":["new_project","add_action"]},"projectTitle":string,"outcome":string,
+                "projectId":string,"actionTitle":string,"milestones":{"type":"array","maxItems":8,"items":string}}), &["mode"]),
+        function("dispatch_cli_worker", "生成待确认的 Codex 委托。提供用户本次明示的仓库路径或已有项目 ID。",
+            json!({"title":string,"repository":string,"projectId":string,"taskBrief":string}), &["title","taskBrief"]),
+        function("present_curated_picks", "提炼至多三条精选，原样使用本轮 web_search 的真实链接。价格无证据时省略，存档文字可选。",
+            json!({"badge":string,"items":{"type":"array","minItems":1,"maxItems":3,"items":{"type":"object",
+                "properties":{"title":string,"reason":string,"priceOrTag":string,"url":string},
+                "required":["title","reason","url"],"additionalProperties":false}},"noteContentToSave":string}), &["items"]),
+    ]
+}
+
+pub(super) fn activity(name: &str) -> &'static str {
+    match name {
+        "read_user_profile" => "读取个人档案",
+        "query_projects" => "查询项目",
+        "search_notes" => "检索本地笔记",
+        "read_ambient_sensors" => "读取本地传感器",
+        "web_search" => "检索公开资料",
+        "read_local_file" => "读取附件",
+        "save_note" => "准备笔记草稿",
+        "propose_project_change" => "准备项目建议",
+        "dispatch_cli_worker" => "准备 Codex 委托",
+        "present_curated_picks" => "整理精选",
+        _ => "处理工具调用",
+    }
+}
+
+fn mentions_repository_path(input: &str, path: &str) -> bool {
+    let normalize = |value: &str| {
+        let value = value.replace('\\', "/");
+        if cfg!(windows) {
+            value.to_lowercase()
+        } else {
+            value
+        }
+    };
+    normalize(input).contains(&normalize(path))
+}
+
+pub(super) struct Tools<'a> {
+    pub(super) app: &'a tauri::AppHandle,
+    pub(super) client: &'a reqwest::Client,
+    pub(super) key: &'a str,
+    pub(super) user_input: &'a str,
+    pub(super) attachments: Attachments,
+    pub(super) searched: HashSet<String>,
+}
+
+impl Tools<'_> {
+    pub(super) async fn execute(&mut self, name: &str, value: Value) -> Result<ToolOutput, String> {
+        let value = match name {
+            "read_user_profile" => {
+                let _: Empty = decode(value)?;
+                json!({"markdown":asaba_profile::profile(self.app).await?})
+            }
+            "query_projects" => query_projects(&database_path(self.app)?, decode(value)?).await?,
+            "search_notes" => {
+                let args: SearchInput = decode(value)?;
+                search_notes(&database_path(self.app)?, &checked(args.query, 128)?).await?
+            }
+            "read_ambient_sensors" => {
+                let _: Empty = decode(value)?;
+                ambient(&database_path(self.app)?, Local::now()).await?
+            }
+            "web_search" => {
+                let args: SearchInput = decode(value)?;
+                let sources =
+                    asaba_web_search::search(self.client, self.key, &checked(args.query, 128)?, 8)
+                        .await?;
+                self.searched
+                    .extend(sources.iter().map(|source| source.url.clone()));
+                json!({"sources":sources})
+            }
+            "read_local_file" => {
+                let args: AttachmentInput = decode(value)?;
+                self.attachments.read(&args.attachment_id).await?
+            }
+            "save_note" => {
+                let args: NoteInput = decode(value)?;
+                return Ok(ToolOutput::proposal(
+                    ActionPlan::SaveNote {
+                        title: args.title,
+                        markdown: args.markdown,
+                        sources: vec![],
+                    }
+                    .normalized()?,
+                ));
+            }
+            "propose_project_change" => {
+                let change = decode::<ProjectChange>(value)?.normalized()?;
+                let expected_project_updated_at =
+                    if let ProjectChange::AddAction { project_id, .. } = &change {
+                        Some(project_revision(&database_path(self.app)?, project_id).await?)
+                    } else {
+                        None
+                    };
+                return Ok(ToolOutput::proposal(ActionPlan::Project {
+                    change,
+                    expected_project_updated_at,
+                }));
+            }
+            "dispatch_cli_worker" => {
+                let args: WorkerInput = decode(value)?;
+                let supplied = args
+                    .repository
+                    .map(|path| checked(path, 2048))
+                    .transpose()?;
+                if supplied
+                    .as_ref()
+                    .is_some_and(|path| !mentions_repository_path(self.user_input, path))
+                {
+                    return Err("请使用用户本轮明确指定的仓库目录，或已有项目的绑定目录。".into());
+                }
+                let project_id = args.project_id.map(|id| checked(id, 300)).transpose()?;
+                let (repository, base) = companion_worker::agent_repository(
+                    self.app,
+                    project_id.as_deref(),
+                    supplied.as_deref(),
+                )
+                .await?;
+                return Ok(ToolOutput::proposal(
+                    ActionPlan::Worker {
+                        title: args.title,
+                        repository,
+                        task_brief: args.task_brief,
+                        project_id,
+                        base,
+                    }
+                    .normalized()?,
+                ));
+            }
+            "present_curated_picks" => return decode::<Picks>(value)?.present(&self.searched),
+            _ => return Err("未知工具。".into()),
+        };
+        Ok(ToolOutput { value, card: None })
+    }
+}
+
+pub(super) fn database_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    Ok(app
+        .path()
+        .app_config_dir()
+        .map_err(|_| "无法定位本机资料库。")?
+        .join("mind-garden.db"))
+}
+
+async fn open_readonly(path: &Path) -> Result<SqliteConnection, String> {
+    let mut options = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .create_if_missing(false)
+        .pragma("query_only", "ON")
+        .busy_timeout(Duration::from_secs(2));
+    if cfg!(windows) {
+        options = options.serialized(true).statement_cache_capacity(0);
+    }
+    SqliteConnection::connect_with(&options)
+        .await
+        .map_err(db_error)
+}
+
+fn db_error(error: sqlx::Error) -> String {
+    match &error {
+        sqlx::Error::Database(error) if error.code().as_deref() == Some("5") => {
+            "本机资料库繁忙，请稍后再试。".into()
+        }
+        _ => "本机资料库暂不可读取。".into(),
+    }
+}
+
+async fn has_table(db: &mut SqliteConnection, table: &str) -> Result<bool, String> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)")
+        .bind(table)
+        .fetch_one(db)
+        .await
+        .map_err(db_error)
+}
+
+pub(super) async fn read_receipt(
+    path: &Path,
+    action_id: &str,
+) -> Result<Option<PersistedRef>, String> {
+    if !path.try_exists().map_err(|_| "无法访问本机资料库。")? {
+        return Ok(None);
+    }
+    let mut db = open_readonly(path).await?;
+    if !has_table(&mut db, "app_meta").await? {
+        return Ok(None);
+    }
+    let record: Option<String> = sqlx::query_scalar("SELECT value FROM app_meta WHERE key=?")
+        .bind(format!("asaba_agent_action:{action_id}"))
+        .fetch_optional(&mut db)
+        .await
+        .map_err(db_error)?;
+    record
+        .map(|record| serde_json::from_str(&record).map_err(|_| "写入回执格式不正确。".into()))
+        .transpose()
+}
+
+async fn project_revision(path: &Path, id: &str) -> Result<String, String> {
+    let mut db = open_readonly(path).await?;
+    sqlx::query_scalar(
+        "SELECT updated_at FROM projects WHERE id=? AND status='active' AND is_draft=0",
+    )
+    .bind(id)
+    .fetch_optional(&mut db)
+    .await
+    .map_err(db_error)?
+    .ok_or_else(|| "项目已不可用，请重新生成建议。".into())
+}
+
+fn like(query: &str) -> String {
+    format!(
+        "%{}%",
+        query
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    )
+}
+
+fn parse_json(text: String) -> Value {
+    serde_json::from_str(&text).unwrap_or(Value::Null)
+}
+
+async fn project_rows(
+    db: &mut SqliteConnection,
+    sql: &str,
+    id: &str,
+) -> Result<Vec<Value>, String> {
+    let rows: Vec<String> = sqlx::query_scalar(sql)
+        .bind(id)
+        .fetch_all(db)
+        .await
+        .map_err(db_error)?;
+    Ok(rows.into_iter().map(parse_json).collect())
+}
+
+async fn query_projects(path: &Path, args: ProjectsInput) -> Result<Value, String> {
+    let mut db = open_readonly(path).await?;
+    let id = args
+        .project_id
+        .map(|value| checked(value, 300))
+        .transpose()?;
+    let query = args
+        .query
+        .map(|value| checked(value, 128))
+        .transpose()?
+        .map(|value| like(&value));
+    let rows = sqlx::query(
+        "SELECT id,title,outcome,status,planning_mode,updated_at FROM projects
+        WHERE status='active' AND is_draft=0 AND (? IS NULL OR id=?)
+          AND (? IS NULL OR title LIKE ? ESCAPE '\\' OR outcome LIKE ? ESCAPE '\\')
+        ORDER BY updated_at DESC,id LIMIT 8",
+    )
+    .bind(&id)
+    .bind(&id)
+    .bind(&query)
+    .bind(&query)
+    .bind(&query)
+    .fetch_all(&mut db)
+    .await
+    .map_err(db_error)?;
+    let mut result = Vec::new();
+    for row in rows {
+        let id: String = row.get("id");
+        let milestones = project_rows(
+            &mut db,
+            "SELECT json_object('id',id,'title',substr(title,1,160),
+            'definitionOfDone',substr(definition_of_done,1,240),'status',status,'dueDate',due_date)
+             FROM project_milestones WHERE project_id=? ORDER BY sort_order,id LIMIT 8",
+            &id,
+        )
+        .await?;
+        let tasks = project_rows(&mut db, "SELECT json_object('id',id,'title',substr(title,1,160),'milestoneId',milestone_id,
+            'status',status,'dueDate',due_date,'currentFocus',substr(current_focus,1,160),
+            'waitingFor',substr(waiting_for,1,160),'resumeAction',substr(resume_action,1,160))
+             FROM project_tasks WHERE project_id=? AND deleted_at IS NULL AND status IN ('next','waiting')
+             ORDER BY CASE status WHEN 'next' THEN 0 ELSE 1 END,sort_order,id LIMIT 8", &id).await?;
+        let logs = project_rows(&mut db, "SELECT json_object('taskId',task_id,'kind',kind,'body',substr(body,1,240),'createdAt',created_at)
+             FROM project_logs WHERE project_id=? ORDER BY created_at DESC,id DESC LIMIT 4", &id).await?;
+        result.push(json!({"id":id,"title":clip(&row.get::<String,_>("title"),160),"outcome":clip(&row.get::<String,_>("outcome"),500),
+            "status":row.get::<String,_>("status"),"planningMode":row.get::<String,_>("planning_mode"),
+            "updatedAt":row.get::<String,_>("updated_at"),"milestones":milestones,"actions":tasks,"logs":logs}));
+    }
+    Ok(json!({"projects":result}))
+}
+
+async fn search_notes(path: &Path, query: &str) -> Result<Value, String> {
+    let mut db = open_readonly(path).await?;
+    let has_project: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('articles') WHERE name='project_id')",
+    )
+    .fetch_one(&mut db)
+    .await
+    .map_err(db_error)?;
+    let project = if has_project { "a.project_id" } else { "NULL" };
+    let output = |fts: bool| {
+        format!(
+        "SELECT json_object('id',a.id,'title',substr(a.title,1,160),'collection',a.collection,'projectId',{project},
+          'excerpt',CASE WHEN instr(lower(a.body),lower(?1))>0 THEN substr(a.body,max(1,instr(lower(a.body),lower(?1))-60),360)
+          ELSE substr(coalesce(nullif(a.summary,''),a.body),1,360) END,'updatedAt',a.updated_at)
+         FROM articles a WHERE a.deleted_at IS NULL AND {} ORDER BY a.updated_at DESC,a.id LIMIT 8",
+        if fts { "a.id IN (SELECT id FROM articles_fts WHERE articles_fts MATCH ?2)" }
+        else { "(a.title LIKE ?2 ESCAPE '\\' OR a.summary LIKE ?2 ESCAPE '\\' OR a.body LIKE ?2 ESCAPE '\\' OR a.tags_json LIKE ?2 ESCAPE '\\')" }
+    )
+    };
+    let mut notes = Vec::new();
+    if has_table(&mut db, "articles_fts").await? {
+        let phrase = format!("\"{}\"", query.replace('"', "\"\""));
+        notes = sqlx::query_scalar::<_, String>(&output(true))
+            .bind(query)
+            .bind(phrase)
+            .fetch_all(&mut db)
+            .await
+            .unwrap_or_default();
+    }
+    if notes.len() < 8 {
+        for row in sqlx::query_scalar::<_, String>(&output(false))
+            .bind(query)
+            .bind(like(query))
+            .fetch_all(&mut db)
+            .await
+            .map_err(db_error)?
+        {
+            if !notes.contains(&row) {
+                notes.push(row);
+            }
+        }
+    }
+    Ok(json!({"notes":notes.into_iter().take(8).map(parse_json).collect::<Vec<_>>()}))
+}
+
+async fn cache(
+    db: &mut SqliteConnection,
+    key: &str,
+    now: chrono::DateTime<Local>,
+) -> Result<Option<Value>, String> {
+    if !has_table(db, "dashboard_cache").await? {
+        return Ok(None);
+    }
+    let row = sqlx::query(
+        "SELECT payload_json,fetched_at,expires_at FROM dashboard_cache WHERE cache_key=?",
+    )
+    .bind(key)
+    .fetch_optional(db)
+    .await
+    .map_err(db_error)?;
+    Ok(row.and_then(|row| {
+        let data = parse_json(row.get("payload_json"));
+        if data.is_null() {
+            return None;
+        }
+        let expires: String = row.get("expires_at");
+        let stale =
+            chrono::DateTime::parse_from_rfc3339(&expires).map_or(true, |value| value <= now);
+        Some(json!({"data":data,"fetchedAt":row.get::<String,_>("fetched_at"),"stale":stale}))
+    }))
+}
+
+async fn ambient(path: &Path, now: chrono::DateTime<Local>) -> Result<Value, String> {
+    let mut db = open_readonly(path).await?;
+    let today = now.date_naive();
+    let day = today.to_string();
+    let since = today
+        .checked_sub_days(Days::new(6))
+        .ok_or("日期超出范围。")?
+        .to_string();
+    let focus = if has_table(&mut db, "focus_sessions").await? {
+        let midnight = today
+            .and_hms_opt(0, 0, 0)
+            .and_then(|time| Local.from_local_datetime(&time).earliest())
+            .ok_or("无法确定本地日期起点。")?
+            .to_rfc3339();
+        Some(sqlx::query_scalar::<_,i64>("SELECT coalesce(sum(duration_seconds),0) FROM focus_sessions
+             WHERE ended_at IS NOT NULL AND duration_seconds>0 AND julianday(started_at)>=julianday(?) AND julianday(started_at)<=julianday(?)")
+            .bind(midnight).bind(now.to_rfc3339()).fetch_one(&mut db).await.map_err(db_error)?)
+    } else {
+        None
+    };
+    let mut health = BTreeMap::<String, Value>::new();
+    if has_table(&mut db, "health_daily_logs").await? {
+        let minutes: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pragma_table_info('health_daily_logs') WHERE name='sleep_minutes')")
+            .fetch_one(&mut db).await.map_err(db_error)?;
+        let sql = format!("SELECT log_date,steps,sleep_start,sleep_end,{} AS minutes FROM health_daily_logs WHERE log_date BETWEEN ? AND ?",
+            if minutes { "sleep_minutes" } else { "NULL" });
+        for row in sqlx::query(&sql)
+            .bind(&since)
+            .bind(&day)
+            .fetch_all(&mut db)
+            .await
+            .map_err(db_error)?
+        {
+            health.insert(row.get("log_date"), json!({"steps":row.get::<Option<i64>,_>("steps"),
+                "sleepStart":row.get::<String,_>("sleep_start"),"sleepEnd":row.get::<String,_>("sleep_end"),
+                "sleepMinutes":row.get::<Option<i64>,_>("minutes")}));
+        }
+    }
+    if has_table(&mut db, "health_xiaomi_days").await? {
+        for row in sqlx::query(
+            "SELECT log_date,state_json FROM health_xiaomi_days WHERE log_date BETWEEN ? AND ?",
+        )
+        .bind(&since)
+        .bind(&day)
+        .fetch_all(&mut db)
+        .await
+        .map_err(db_error)?
+        {
+            let raw = parse_json(row.get("state_json"));
+            if !raw["latest"].is_object() {
+                continue;
+            }
+            let entry = health
+                .entry(row.get("log_date"))
+                .or_insert_with(|| json!({}));
+            if entry["steps"].is_null() && raw["stepsLocked"] != true {
+                entry["steps"] = raw["latest"]["steps"].clone();
+            }
+            if entry["sleepMinutes"].is_null()
+                && raw["sleepLocked"] != true
+                && entry["sleepStart"].as_str().unwrap_or("").is_empty()
+            {
+                entry["sleepMinutes"] = raw["latest"]["sleep"]["sleepMinutes"].clone();
+                entry["sleepStart"] = raw["latest"]["sleep"]["sleepStart"].clone();
+                entry["sleepEnd"] = raw["latest"]["sleep"]["sleepEnd"].clone();
+            }
+            entry["xiaomiSyncedAt"] = raw["syncedAt"].clone();
+        }
+    }
+    let weather = if has_table(&mut db, "dashboard_preferences").await? {
+        let location: Option<(Option<f64>,Option<f64>,String)> = sqlx::query_as(
+            "SELECT latitude,longitude,timezone FROM dashboard_preferences WHERE id=1 AND weather_enabled=1")
+            .fetch_optional(&mut db).await.map_err(db_error)?;
+        if let Some((Some(lat), Some(lon), timezone)) = location {
+            cache(&mut db, &format!("weather:{lat:.4}:{lon:.4}"), now).await?.map(|cached| {
+                let data = &cached["data"];
+                let forecast = data["daily"].as_array().and_then(|days| days.iter().find(|value| value["date"] == day));
+                let current = data["current"]["time"].as_str().filter(|value| value.starts_with(&day)).map(|_| data["current"].clone());
+                json!({"timezone":timezone,"current":current,"today":forecast,"fetchedAt":cached["fetchedAt"],"stale":cached["stale"]})
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let brief = cache(&mut db, "aihot:brief", now).await?.map(|cached| {
+        let data = &cached["data"];
+        let daily = (data["daily"]["date"] == day).then(|| data["daily"].clone());
+        let items: Vec<_> = data["items"].as_array().into_iter().flatten()
+            .filter(|item| item["publishedAt"].as_str().and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .is_some_and(|time| time.with_timezone(&Local).date_naive() == today))
+            .take(3).map(|item| json!({"title":item["title"],"summary":item["summary"],"url":item["aihotUrl"]})).collect();
+        json!({"daily":daily,"items":items,"fetchedAt":cached["fetchedAt"],"stale":cached["stale"]})
+    });
+    Ok(json!({"date":day,"weather":weather,"health":health,"focusSeconds":focus,"aiBrief":brief}))
+}
+
+const MAX_ATTACHMENT_BYTES: u64 = 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct Attachments(Vec<Attachment>);
+
+struct Attachment {
+    name: String,
+    docx: bool,
+    file: File,
+}
+
+impl Attachments {
+    pub(super) fn open(paths: Vec<String>) -> Result<Self, String> {
+        if paths.len() > 5 {
+            return Err("每轮最多可附带五个文件。".into());
+        }
+        let mut files = Vec::new();
+        for path in paths {
+            let path = PathBuf::from(path);
+            if !path.is_absolute() {
+                return Err("附件需要使用本机绝对路径。".into());
+            }
+            let path = path.canonicalize().map_err(|_| "无法定位附件。")?;
+            if !path.is_file() {
+                return Err("附件须为普通文件。".into());
+            }
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("附件文件名无法读取。")?
+                .to_owned();
+            let docx = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("docx"));
+            let file = File::open(path).map_err(|_| "无法打开附件。")?;
+            let metadata = file.metadata().map_err(|_| "无法读取附件大小。")?;
+            if !metadata.is_file() || metadata.len() > MAX_ATTACHMENT_BYTES {
+                return Err("每个附件须为不超过 1 MiB 的普通文件。".into());
+            }
+            files.push(Attachment { name, docx, file });
+        }
+        Ok(Self(files))
+    }
+
+    pub(super) fn descriptions(&self) -> Vec<Value> {
+        self.0
+            .iter()
+            .enumerate()
+            .map(|(index, file)| json!({"id":format!("attachment-{}",index+1),"name":file.name}))
+            .collect()
+    }
+
+    async fn read(&self, id: &str) -> Result<Value, String> {
+        let index = id
+            .strip_prefix("attachment-")
+            .and_then(|value| value.parse::<usize>().ok())
+            .and_then(|value| value.checked_sub(1));
+        let attachment = index
+            .and_then(|index| self.0.get(index))
+            .ok_or("只能读取本轮附带的文件。")?;
+        let mut file = attachment.file.try_clone().map_err(|_| "无法读取附件。")?;
+        let docx = attachment.docx;
+        let content = tauri::async_runtime::spawn_blocking(move || {
+            file.seek(SeekFrom::Start(0))
+                .map_err(|_| "无法读取附件。")?;
+            let bytes = attachment_bytes(file)?;
+            if docx {
+                return docx_text(bytes);
+            }
+            let value =
+                String::from_utf8(bytes).map_err(|_| "附件需要 UTF-8 文本或 DOCX 正文。")?;
+            if value.contains('\0') {
+                return Err("附件需要 UTF-8 文本或 DOCX 正文。".into());
+            }
+            Ok(value)
+        })
+        .await
+        .map_err(|_| "附件读取任务失败。")??;
+        Ok(
+            json!({"name":attachment.name,"text":clip(&content,12_000),"truncated":content.chars().count()>12_000}),
+        )
+    }
+}
+
+fn attachment_bytes(reader: impl Read) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_ATTACHMENT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "无法读取附件。")?;
+    if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+        return Err("附件正文不能超过 1 MiB。".into());
+    }
+    Ok(bytes)
+}
+
+fn docx_text(bytes: Vec<u8>) -> Result<String, String> {
+    use quick_xml::events::Event;
+    let mut archive =
+        zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| "DOCX 格式有误。")?;
+    let xml = attachment_bytes(
+        archive
+            .by_name("word/document.xml")
+            .map_err(|_| "DOCX 缺少正文。")?,
+    )?;
+    let mut xml = quick_xml::Reader::from_reader(xml.as_slice());
+    let mut output = String::new();
+    let mut in_text = false;
+    loop {
+        match xml.read_event().map_err(|_| "DOCX 正文格式有误。")? {
+            Event::Start(tag) if tag.local_name().as_ref() == b"t" => in_text = true,
+            Event::End(tag) if tag.local_name().as_ref() == b"t" => in_text = false,
+            Event::End(tag) if tag.local_name().as_ref() == b"p" => output.push('\n'),
+            Event::Empty(tag) if tag.local_name().as_ref() == b"tab" => output.push('\t'),
+            Event::Empty(tag) if tag.local_name().as_ref() == b"br" => output.push('\n'),
+            Event::Text(text) if in_text => {
+                output.push_str(&text.xml_content().map_err(|_| "DOCX 正文编码有误。")?)
+            }
+            Event::GeneralRef(reference) if in_text => {
+                if let Some(character) = reference
+                    .resolve_char_ref()
+                    .map_err(|_| "DOCX 正文编码有误。")?
+                {
+                    output.push(character);
+                } else {
+                    let name = reference.decode().map_err(|_| "DOCX 正文编码有误。")?;
+                    output.push_str(
+                        quick_xml::escape::resolve_predefined_entity(&name)
+                            .ok_or("DOCX 正文包含未知实体。")?,
+                    );
+                }
+            }
+            Event::DocType(_) => return Err("DOCX 正文包含不受支持的文档定义。".into()),
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::Executor;
+
+    #[test]
+    fn repository_mentions_allow_mixed_path_separators() {
+        let input = r"请在 D:\Work/Asaba\Project 里检查导出功能";
+        assert!(mentions_repository_path(input, r"D:/Work\Asaba/Project"));
+        assert_eq!(
+            mentions_repository_path(input, r"d:/work\asaba/project"),
+            cfg!(windows)
+        );
+        assert!(!mentions_repository_path(input, r"D:\Work\Unrelated"));
+    }
+
+    #[test]
+    fn tool_names_are_unique_and_validation_rejects_unknown_arguments() {
+        let tools = tool_definitions();
+        let names = tools
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect::<HashSet<_>>();
+        assert_eq!(tools.len(), 10);
+        assert_eq!(names.len(), tools.len());
+        assert!(decode::<Empty>(json!({})).is_ok());
+        assert!(decode::<Empty>(json!({"unexpected":1})).is_err());
+        assert!(decode::<ProjectsInput>(json!({"projectId":1})).is_err());
+        assert!(decode::<SearchInput>(json!({})).is_err());
+        assert!(checked("a".repeat(129), 128).is_err());
+        assert!(decode::<AttachmentInput>(json!({"path":"somewhere"})).is_err());
+        assert!(decode::<NoteInput>(json!({"markdown":"正文"})).is_err());
+        assert!(decode::<WorkerInput>(
+            json!({"title":"开发任务","taskBrief":"更新导出说明","command":"extra"})
+        )
+        .is_err());
+        assert!(decode::<ProjectChange>(
+            json!({"mode":"add_action","projectId":"p","actionTitle":"A","milestones":[]})
+        )
+        .is_err());
+        let project = decode::<ProjectChange>(json!({"mode":"new_project","projectTitle":"计划","outcome":"产出","milestones":["第一阶段"]})).unwrap().normalized().unwrap();
+        assert!(matches!(project, ProjectChange::NewProject { .. }));
+        let plan = ActionPlan::Project {
+            change: ProjectChange::AddAction {
+                project_id: "id".into(),
+                action_title: "草案".into(),
+            },
+            expected_project_updated_at: Some("snapshot".into()),
+        };
+        assert!(plan.edited(Some(json!({"projectId":"another"}))).is_err());
+        assert!(plan.edited(Some(json!({"actionTitle":" "}))).is_err());
+        assert_ne!(
+            plan.edited(Some(json!({"actionTitle":"编辑后的标题"})))
+                .unwrap(),
+            plan
+        );
+    }
+
+    #[test]
+    fn picks_require_distinct_urls_from_this_run() {
+        let found = HashSet::from(["https://example.org/real".to_owned()]);
+        let selection = |url: &str| json!({"title":"精选","reason":"有出处","url":url});
+        let draft = |items: Vec<Value>| {
+            decode::<Picks>(json!({"items":items,"noteContentToSave":"比较结果"})).unwrap()
+        };
+        let output = draft(vec![selection("https://example.org/real#part")])
+            .present(&found)
+            .unwrap();
+        let (card, note) = output.card.unwrap();
+        assert_eq!(
+            serde_json::to_value(card).unwrap()["items"][0]["url"],
+            "https://example.org/real"
+        );
+        assert!(
+            matches!(note, Some(ActionPlan::SaveNote{sources,..}) if sources == ["https://example.org/real"])
+        );
+        assert!(draft(vec![selection("https://example.org/made-up")])
+            .present(&found)
+            .is_err());
+        assert!(draft(vec![selection("https://example.org/real")])
+            .present(&HashSet::new())
+            .is_err());
+        assert!(draft(vec![
+            selection("https://example.org/real"),
+            selection("https://example.org/real#duplicate")
+        ])
+        .present(&found)
+        .is_err());
+        assert!(draft(vec![]).present(&found).is_err());
+    }
+
+    #[test]
+    fn unlisted_attachments_large_documents_and_bad_docx_are_rejected() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(runtime
+            .block_on(Attachments::default().read("C:/private.txt"))
+            .is_err());
+        assert!(Attachments::open(vec!["relative.txt".into()]).is_err());
+        assert!(docx_text(b"not a docx".to_vec()).is_err());
+        assert!(attachment_bytes(std::io::repeat(b'a')).is_err());
+        let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        use std::io::Write;
+        archive
+            .start_file(
+                "word/document.xml",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        archive
+            .write_all(b"<w:document><w:p><w:r><w:t>a &amp; b</w:t></w:r></w:p></w:document>")
+            .unwrap();
+        assert_eq!(
+            docx_text(archive.finish().unwrap().into_inner()).unwrap(),
+            "a & b\n"
+        );
+    }
+
+    #[test]
+    fn queries_legacy_database_without_mutating_or_creating_it() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let path = std::env::temp_dir().join(format!("asaba-{}.db", Uuid::new_v4()));
+        runtime.block_on(async {
+            assert!(open_readonly(&path).await.is_err());
+            assert!(read_receipt(&path,"action").await.unwrap().is_none());
+            assert!(!path.exists());
+            let mut fixture = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path).create_if_missing(true)).await.unwrap();
+            fixture.execute("CREATE TABLE articles(id,title,collection,summary,body,tags_json,updated_at,deleted_at);
+                INSERT INTO articles VALUES('n','中文条目','notes','','同一篇中文笔记','[]','2026-11-20',NULL);
+                INSERT INTO articles VALUES('gone','中文删除','notes','','旧内容','[]','2026-11-21','2026-11-21');
+                CREATE VIRTUAL TABLE articles_fts USING fts5(id,title);
+                INSERT INTO articles_fts VALUES('n','中文条目'),('gone','中文删除');
+                CREATE TABLE health_daily_logs(log_date,steps,sleep_start,sleep_end);
+                INSERT INTO health_daily_logs VALUES('2026-11-21',100,'23:00','07:00');
+                CREATE TABLE dashboard_cache(cache_key,payload_json,fetched_at,expires_at);
+                INSERT INTO dashboard_cache VALUES('aihot:brief','{\"daily\":{\"date\":\"2026-11-21\",\"lead\":\"AI资讯\"},\"items\":[]}',
+                    '2026-11-20T00:00:00Z','2026-11-20T03:00:00Z');
+                CREATE TABLE focus_sessions(started_at,ended_at,duration_seconds);
+                CREATE TABLE projects(id,title,outcome,status,is_draft,planning_mode,updated_at);
+                INSERT INTO projects VALUES('p','项目','结果','active',0,'direct','v1');
+                CREATE TABLE project_milestones(id,project_id,title,definition_of_done,status,sort_order,due_date);
+                CREATE TABLE project_tasks(id,project_id,milestone_id,title,status,due_date,current_focus,waiting_for,resume_action,deleted_at,sort_order);
+                INSERT INTO project_tasks VALUES('t','p',NULL,'等答复','waiting','','','答复','催办',NULL,10);
+                INSERT INTO project_tasks VALUES('deleted','p',NULL,'删除','next','','','','','deleted',20);
+                CREATE TABLE project_logs(id,project_id,task_id,kind,body,created_at);
+                INSERT INTO project_logs VALUES('a','p','t','general','旧日志','2026-11-20'),('b','p','t','general','新日志','2026-11-21');
+                CREATE TABLE app_meta(key TEXT PRIMARY KEY,value TEXT);
+                INSERT INTO app_meta VALUES('asaba_agent_action:action','{\"type\":\"note\",\"id\":\"notes/asaba-action\"}');").await.unwrap();
+            let start = Local.with_ymd_and_hms(2026,11,21,0,0,0).unwrap();
+            for (time, end, length) in [(start-chrono::Duration::minutes(5),true,600),(start+chrono::Duration::hours(1),true,300),(start+chrono::Duration::hours(2),false,500)] {
+                sqlx::query("INSERT INTO focus_sessions VALUES(?,?,?)").bind(time.to_rfc3339())
+                    .bind(end.then(|| (time+chrono::Duration::minutes(10)).to_rfc3339())).bind(length).execute(&mut fixture).await.unwrap();
+            }
+            fixture.close().await.unwrap();
+            let mut connection = open_readonly(&path).await.unwrap();
+            assert!(connection.execute("CREATE TABLE cant_write(x)").await.is_err());
+            connection.close().await.unwrap();
+            let found = search_notes(&path, "中文").await.unwrap();
+            assert_eq!(found["notes"].as_array().unwrap().len(),1);
+            assert_eq!(found["notes"][0]["id"],"n");
+            let reading = ambient(&path, Local.with_ymd_and_hms(2026,11,21,12,0,0).unwrap()).await.unwrap();
+            assert_eq!(reading["health"]["2026-11-21"]["steps"],100);
+            assert!(reading["health"]["2026-11-21"]["sleepMinutes"].is_null());
+            assert_eq!(reading["focusSeconds"],300);
+            assert_eq!(reading["aiBrief"]["stale"],true);
+            assert!(reading["weather"].is_null());
+            let projects = query_projects(&path, ProjectsInput { project_id:None,query:None }).await.unwrap();
+            assert_eq!(projects["projects"][0]["actions"].as_array().unwrap().len(),1);
+            assert_eq!(projects["projects"][0]["actions"][0]["id"],"t");
+            assert_eq!(projects["projects"][0]["logs"][0]["body"],"新日志");
+            assert_eq!(read_receipt(&path,"action").await.unwrap(),Some(PersistedRef::Note{id:"notes/asaba-action".into()}));
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+}

@@ -29,7 +29,7 @@ import {
   type ProjectWeekState,
   type ProjectWeekWrite,
 } from "./project-repository";
-import { executeSqliteTransaction, type SqliteDatabase, type SqliteStatement } from "./sqlite-article-repository";
+import { executeSqliteCreateWithReceipt, executeSqliteTransaction, type SqliteCreateReceipt, type SqliteDatabase, type SqliteStatement } from "./sqlite-article-repository";
 import { projectWeekKey, readWeekSettings, type WeekAction } from "../project-week";
 import { normalizeProjectTags } from "../project-selectors";
 
@@ -765,7 +765,7 @@ export class SqliteProjectRepository implements ProjectRepository {
     }
   }
 
-  async saveWorkspace(project: Project, milestones: Milestone[], task: ProjectTask | null, branches: Project[] = []): Promise<Project> {
+  async saveWorkspace(project: Project, milestones: Milestone[], task: ProjectTask | null, branches: Project[] = [], receipt?: SqliteCreateReceipt): Promise<Project> {
     this.indexCache.clear();
     try {
       await this.initialize();
@@ -907,7 +907,11 @@ export class SqliteProjectRepository implements ProjectRepository {
           ],
         });
       }
-      await executeSqliteTransaction(this.database, statements);
+      if (receipt) {
+        await executeSqliteCreateWithReceipt(this.database, statements, { type: "project", id: savedProject.id }, receipt);
+      } else {
+        await executeSqliteTransaction(this.database, statements);
+      }
       return savedProject;
     } catch (error) {
       if (error instanceof ProjectRepositoryError) throw error;
@@ -1104,7 +1108,7 @@ export class SqliteProjectRepository implements ProjectRepository {
     }
   }
 
-  async saveTask(task: ProjectTask, expectedProjectUpdatedAt?: string): Promise<ProjectTask> {
+  async saveTask(task: ProjectTask, expectedProjectUpdatedAt?: string, receipt?: SqliteCreateReceipt): Promise<ProjectTask> {
     this.indexCache.clear();
     if (!task.title.trim()) {
       throw new ProjectRepositoryError("行动名称不能为空", "invalid_data");
@@ -1155,7 +1159,11 @@ export class SqliteProjectRepository implements ProjectRepository {
           sql: "UPDATE projects SET updated_at = ? WHERE id = ?",
           bindValues: [now, saved.projectId],
         });
-      await executeSqliteTransaction(this.database, statements);
+      if (receipt) {
+        await executeSqliteCreateWithReceipt(this.database, statements, { type: "task", id: saved.id }, receipt);
+      } else {
+        await executeSqliteTransaction(this.database, statements);
+      }
       return saved;
     } catch (error) {
       if (error instanceof ProjectRepositoryError) throw error;

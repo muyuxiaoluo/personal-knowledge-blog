@@ -4,6 +4,7 @@ import type {
   StoredArticle,
 } from "../types";
 import type { AttentionSource } from "../asaba-attention";
+import type { AsabaPersistedRef } from "../asaba-agent-types";
 import {
   ArticleRepositoryError,
   sortArticles,
@@ -53,6 +54,36 @@ export async function executeSqliteTransaction(
   } catch (error) {
     await database.execute("ROLLBACK").catch(() => undefined);
     throw error;
+  }
+}
+
+export type SqliteCreateReceipt = { actionId: string; reference: AsabaPersistedRef };
+
+export async function executeSqliteCreateWithReceipt(
+  database: SqliteDatabase,
+  statements: SqliteStatement[],
+  target: AsabaPersistedRef,
+  receipt: SqliteCreateReceipt,
+) {
+  if (receipt.reference.type !== target.type || receipt.reference.id !== target.id) {
+    throw new Error("写入回执与资料库目标不匹配。");
+  }
+  const table = { project: "projects", task: "project_tasks", note: "articles" }[target.type];
+  const key = "asaba_agent_action:" + receipt.actionId;
+  const value = JSON.stringify({ type: target.type, id: target.id });
+  try {
+    await executeSqliteTransaction(database, [
+      { sql: "INSERT INTO app_meta(key,value) VALUES (?,?)", bindValues: [key, value] },
+      {
+        sql: "SELECT json_extract(CASE WHEN EXISTS (SELECT 1 FROM " + table +
+          " WHERE id=?) THEN 'entity already exists' ELSE '{}' END, '$')",
+        bindValues: [target.id],
+      },
+      ...statements,
+    ]);
+  } catch (error) {
+    const [committed] = await database.select<{ value: string }>("SELECT value FROM app_meta WHERE key=?", [key]);
+    if (committed?.value !== value) throw error;
   }
 }
 
@@ -453,7 +484,9 @@ export class SqliteArticleRepository implements SyncCapableArticleRepository {
     });
   }
 
-  async save(article: Article): Promise<StoredArticle> {
+  async save(article: Article): Promise<StoredArticle>;
+  async save(article: Article, receipt: SqliteCreateReceipt): Promise<void>;
+  async save(article: Article, receipt?: SqliteCreateReceipt): Promise<StoredArticle | void> {
     const title = article.title.trim();
     const body = article.body;
     if (!title || !body.trim()) {
@@ -471,8 +504,8 @@ export class SqliteArticleRepository implements SyncCapableArticleRepository {
         const collectionLabel = article.collectionLabel || "想法与随笔";
         const expectedVersion = article.storage?.version ?? null;
 
-        const result = await this.database.execute(
-          `INSERT INTO articles (${articleColumns})
+        const statement: SqliteStatement = {
+          sql: `INSERT INTO articles (${articleColumns})
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'pending', NULL)
            ON CONFLICT(id) DO UPDATE SET
              slug = excluded.slug,
@@ -500,7 +533,7 @@ export class SqliteArticleRepository implements SyncCapableArticleRepository {
              sync_status = 'pending',
              deleted_at = NULL
            WHERE ? IS NULL OR articles.version = ?`,
-          [
+          bindValues: [
             id,
             slug,
             collection,
@@ -527,7 +560,12 @@ export class SqliteArticleRepository implements SyncCapableArticleRepository {
             expectedVersion,
             expectedVersion,
           ],
-        );
+        };
+        if (receipt) {
+          await executeSqliteCreateWithReceipt(this.database, [statement], { type: "note", id }, receipt);
+          return;
+        }
+        const result = await this.database.execute(statement.sql, statement.bindValues);
 
         if (expectedVersion !== null && result.rowsAffected === 0) {
           throw new ArticleRepositoryError(

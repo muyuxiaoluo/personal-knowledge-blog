@@ -14,6 +14,14 @@ use tauri::Manager;
 #[cfg(desktop)]
 mod asaba;
 #[cfg(desktop)]
+mod asaba_agent;
+#[cfg(desktop)]
+mod asaba_profile;
+#[cfg(desktop)]
+mod asaba_tools;
+#[cfg(desktop)]
+mod asaba_web_search;
+#[cfg(desktop)]
 mod attachments;
 #[cfg(desktop)]
 mod backup;
@@ -291,6 +299,8 @@ pub fn run() {
         .manage(work_observer::ObserverState::default())
         .manage(companion::CompanionState::default())
         .manage(asaba::AsabaObserver::default())
+        .manage(asaba_agent::AgentState::default())
+        .manage(asaba_profile::ProfileWrites::default())
         .manage(companion_worker::AsabaWorkers::default())
         .manage(companion_tts::QianyuVoice::default())
         .manage(companion_stage::PetStage::default())
@@ -421,6 +431,13 @@ pub fn run() {
             asaba::asaba_activity,
             asaba::asaba_shot,
             asaba::asaba_restore_source,
+            asaba_agent::asaba_agent_send,
+            asaba_agent::asaba_agent_cancel,
+            asaba_agent::asaba_agent_confirm_action,
+            asaba_agent::asaba_agent_mark_action_committed,
+            asaba_agent::asaba_agent_history,
+            asaba_profile::asaba_profile_read,
+            asaba_profile::asaba_profile_write,
             companion_worker::asaba_jobs,
             companion_worker::asaba_attention_jobs,
             companion_worker::asaba_repository,

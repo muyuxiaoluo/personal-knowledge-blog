@@ -65,6 +65,8 @@ pub(crate) struct Job {
     workspace_id: Option<String>,
     #[serde(alias = "turnId")]
     run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asaba_run_id: Option<String>,
     pub updated_at: String,
     #[serde(default)]
     attempt: u32,
@@ -160,21 +162,94 @@ fn with_state<T>(
     action(&mut state, &path)
 }
 fn update(app: &tauri::AppHandle, id: &str, edit: impl FnOnce(&mut Job)) -> Result<(), String> {
-    with_state(app, |inner, path| {
+    let changed = with_state(app, |inner, path| {
         let mut next = inner.store.as_ref().unwrap().clone();
         let job = next
             .jobs
             .iter_mut()
             .find(|job| job.id == id)
             .ok_or("委托不存在")?;
+        let original = job.asaba_run_id.as_ref().map(|_| job.clone());
         edit(job);
         job.updated_at = chrono::Utc::now().to_rfc3339();
+        let changed = original
+            .filter(|before| {
+                before.state != job.state
+                    || before.summary != job.summary
+                    || before.diff != job.diff
+                    || before.error != job.error
+                    || before.progress != job.progress
+            })
+            .map(|_| job.clone());
         write_json(path, &next)?;
         inner.store = Some(next);
-        Ok(())
+        Ok(changed)
     })?;
     let _ = app.emit("asaba-jobs-changed", ());
+    if let Some(job) = changed {
+        publish_agent_progress(app, &job);
+    }
     Ok(())
+}
+
+fn publish_agent_progress(app: &tauri::AppHandle, job: &Job) {
+    use crate::asaba_agent::{worker_event, WorkerState};
+    let Some(run_id) = job.asaba_run_id.as_deref() else {
+        return;
+    };
+    let state = match job.state.as_str() {
+        "queued" | "running" | "recovering" => WorkerState::Running,
+        "review" => WorkerState::Review,
+        "completed" | "reviewed" => WorkerState::Completed,
+        _ => WorkerState::Failed,
+    };
+    let summary = job
+        .error
+        .as_ref()
+        .or(job.summary.as_ref())
+        .or(job.progress.as_ref())
+        .cloned()
+        .unwrap_or_else(|| job.label().into());
+    worker_event(app, run_id, &job.id, summary, state, job.diff.clone());
+}
+
+pub(super) fn recover_agent_job(app: &tauri::AppHandle, id: &str) -> Result<bool, String> {
+    let job = with_state(app, |inner, _| {
+        Ok(inner
+            .store
+            .as_ref()
+            .unwrap()
+            .jobs
+            .iter()
+            .find(|job| job.id == id && job.asaba_run_id.is_some())
+            .cloned())
+    })?;
+    if let Some(job) = job {
+        if !job.active() {
+            publish_agent_progress(app, &job);
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub(super) async fn agent_repository(
+    app: &tauri::AppHandle,
+    project_id: Option<&str>,
+    repository: Option<&str>,
+) -> Result<(String, String), String> {
+    let requested = if let Some(repository) = repository {
+        repository.to_owned()
+    } else {
+        with_state(app, |inner, _| {
+            project_id
+                .and_then(|id| inner.store.as_ref().unwrap().repositories.get(id).cloned())
+                .ok_or_else(|| "请在本轮说明仓库目录，或使用已绑定仓库的项目。".into())
+        })?
+    };
+    let root = git_root(&requested).await?;
+    let base = git(&root, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
+    Ok((root.to_string_lossy().into_owned(), base))
 }
 
 pub(super) fn jobs(app: &tauri::AppHandle, project: Option<&str>) -> Result<Vec<Job>, String> {
@@ -439,6 +514,41 @@ pub(crate) async fn asaba_delegate(
     request: Request,
 ) -> Result<Job, String> {
     pet_window(&window)?;
+    delegate(&app, request, None).await
+}
+
+pub(super) async fn agent_delegate(
+    app: &tauri::AppHandle,
+    action_id: &str,
+    run_id: String,
+    title: String,
+    repository: String,
+    task_brief: String,
+    project_id: Option<String>,
+    base: String,
+) -> Result<(), String> {
+    let request = Request {
+        request_id: action_id.into(),
+        note_id: action_id.into(),
+        project_id: project_id.unwrap_or_default(),
+        title,
+        description: task_brief,
+        repository,
+        agent: Agent::Codex,
+        workspace_mode: WorkspaceMode::Copy,
+        previous_job_id: None,
+        allow_local_changes: false,
+    };
+    delegate(app, request, Some((run_id, base)))
+        .await
+        .map(|_| ())
+}
+
+async fn delegate(
+    app: &tauri::AppHandle,
+    request: Request,
+    agent_scope: Option<(String, String)>,
+) -> Result<Job, String> {
     if request.agent != Agent::Codex {
         return Err("请使用对应的委托入口。".into());
     }
@@ -464,69 +574,33 @@ pub(crate) async fn asaba_delegate(
         return Err("请检查委托来源与任务说明。".into());
     }
     let repository = git_root(&request.repository).await?;
+    if let Some((_, base)) = agent_scope.as_ref() {
+        let current = git(&repository, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
+        if repository.to_string_lossy() != request.repository || current != *base {
+            return Err("仓库或基准提交已变化，请重新生成委托。".into());
+        }
+    }
     let had_local_changes = request.workspace_mode == WorkspaceMode::Original
         && !local_changes(&repository).await?.is_empty();
     if had_local_changes && !request.allow_local_changes {
         return Err("目录出现了未提交改动。请重新检查目录，再确认执行方式。".into());
     }
     let repository = repository.to_string_lossy().into_owned();
-    let (job, rx) = with_state(&app, |inner, path| {
-        let mut next = inner.store.as_ref().unwrap().clone();
-        if let Some(existing) = next.jobs.iter().rev().find(|j| j.id == request.request_id) {
-            return Ok((existing.clone(), None));
-        }
-        if next
-            .jobs
-            .iter()
-            .any(|job| job.active() && job.repository.eq_ignore_ascii_case(&repository))
-        {
-            return Err("这个仓库已有一笔委托在处理。".into());
-        }
-        let previous =
-            continuation(&next.jobs, &request, &repository)?.filter(|job| job.session_id.is_some());
-        let job = Job {
-            id: request.request_id,
-            note_id: request.note_id,
-            project_id: request.project_id,
-            title: clip(request.title.trim(), 100),
-            description: request.description,
+    let (job, rx) = with_state(app, |inner, path| {
+        enqueue_codex(
+            inner,
+            path,
+            request,
             repository,
-            agent: request.agent,
-            workspace_mode: request.workspace_mode,
             had_local_changes,
-            previous_job_id: request.previous_job_id,
-            base: previous.and_then(|job| job.base.clone()),
-            session_id: previous.and_then(|job| job.session_id.clone()),
-            workspace_id: previous
-                .filter(|job| job.workspace_mode == WorkspaceMode::Copy)
-                .map(|job| job.workspace_id.clone().unwrap_or_else(|| job.id.clone())),
-            run_id: None,
-            updated_at: chrono::Utc::now().to_rfc3339(),
-            attempt: 0,
-            state: "queued".into(),
-            summary: None,
-            commands: vec![],
-            diff: None,
-            error: None,
-            progress: None,
-            report: None,
-            research: None,
-            document: None,
-            career: None,
-            career_research: None,
-            project_snapshot: None,
-        };
-        next.jobs.push(job.clone());
-        write_json(path, &next)?;
-        inner.store = Some(next);
-        let (tx, rx) = watch::channel(false);
-        inner.cancellation.insert(job.id.clone(), tx);
-        Ok((job, Some(rx)))
+            agent_scope,
+        )
     })?;
     if let Some(rx) = rx {
         let handle = app.clone();
         let task = job.clone();
         let _ = app.emit("asaba-jobs-changed", ());
+        publish_agent_progress(app, &job);
         tauri::async_runtime::spawn(async move {
             if let Err(error) = run(&handle, &task, rx).await {
                 let _ = update(&handle, &task.id, |job| {
@@ -546,6 +620,71 @@ pub(crate) async fn asaba_delegate(
         });
     }
     Ok(job)
+}
+
+fn enqueue_codex(
+    inner: &mut Inner,
+    path: &Path,
+    request: Request,
+    repository: String,
+    had_local_changes: bool,
+    agent_scope: Option<(String, String)>,
+) -> Result<(Job, Option<watch::Receiver<bool>>), String> {
+    let mut next = inner.store.as_ref().unwrap().clone();
+    if let Some(existing) = next.jobs.iter().rev().find(|j| j.id == request.request_id) {
+        return Ok((existing.clone(), None));
+    }
+    if next
+        .jobs
+        .iter()
+        .any(|job| job.active() && job.repository.eq_ignore_ascii_case(&repository))
+    {
+        return Err("这个仓库已有一笔委托在处理。".into());
+    }
+    let previous =
+        continuation(&next.jobs, &request, &repository)?.filter(|job| job.session_id.is_some());
+    let job = Job {
+        id: request.request_id,
+        note_id: request.note_id,
+        project_id: request.project_id,
+        title: clip(request.title.trim(), 100),
+        description: request.description,
+        repository,
+        agent: request.agent,
+        workspace_mode: request.workspace_mode,
+        had_local_changes,
+        previous_job_id: request.previous_job_id,
+        base: agent_scope
+            .as_ref()
+            .map(|(_, base)| base.clone())
+            .or_else(|| previous.and_then(|job| job.base.clone())),
+        asaba_run_id: agent_scope.as_ref().map(|(run_id, _)| run_id.clone()),
+        session_id: previous.and_then(|job| job.session_id.clone()),
+        workspace_id: previous
+            .filter(|job| job.workspace_mode == WorkspaceMode::Copy)
+            .map(|job| job.workspace_id.clone().unwrap_or_else(|| job.id.clone())),
+        run_id: None,
+        updated_at: chrono::Utc::now().to_rfc3339(),
+        attempt: 0,
+        state: "queued".into(),
+        summary: None,
+        commands: vec![],
+        diff: None,
+        error: None,
+        progress: None,
+        report: None,
+        research: None,
+        document: None,
+        career: None,
+        career_research: None,
+        project_snapshot: None,
+    };
+    next.jobs.push(job.clone());
+    write_json(path, &next)?;
+    inner.store = Some(next);
+    let (tx, rx) = watch::channel(false);
+    inner.cancellation.insert(job.id.clone(), tx);
+    Ok((job, Some(rx)))
 }
 
 #[derive(Deserialize)]
@@ -670,6 +809,7 @@ fn start_readonly(
             session_id: None,
             workspace_id: None,
             run_id: None,
+            asaba_run_id: None,
             updated_at: chrono::Utc::now().to_rfc3339(),
             attempt: 0,
             state: "queued".into(),
@@ -819,7 +959,8 @@ async fn run(
             .clone()
             .ok_or("项目会话缺少基础提交，请选择新开会话。")?
     } else {
-        prepare_workspace(Path::new(&job.repository), &directory).await?
+        let pinned = job.asaba_run_id.as_ref().and(job.base.as_deref());
+        prepare_workspace(Path::new(&job.repository), &directory, pinned).await?
     };
     update(app, &job.id, |job| job.base = Some(base.clone()))?;
     let result = match job.agent {
@@ -829,12 +970,19 @@ async fn run(
     finalize(app, job, &base, &result).await
 }
 
-async fn prepare_workspace(repository: &Path, directory: &Path) -> Result<String, String> {
+async fn prepare_workspace(
+    repository: &Path,
+    directory: &Path,
+    pinned: Option<&str>,
+) -> Result<String, String> {
     let parent = directory.parent().ok_or("无法定位委托目录")?;
     tokio::fs::create_dir_all(parent)
         .await
         .map_err(|e| e.to_string())?;
-    let base = git(repository, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
+    let base = match pinned {
+        Some(commit) => commit.to_owned(),
+        None => git(repository, &["rev-parse", "--verify", "HEAD^{commit}"]).await?,
+    };
     git(
         parent,
         &[
@@ -1032,6 +1180,48 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_asaba_dispatch_reserves_one_worker_across_retries_and_restart() {
+        let directory = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let path = directory.join("jobs.json");
+        let action_id = Uuid::new_v4().to_string();
+        let request = || Request {
+            request_id: action_id.clone(),
+            note_id: action_id.clone(),
+            project_id: String::new(),
+            title: "本机委托".into(),
+            description: "核对导出流程".into(),
+            repository: "D:/fixture".into(),
+            agent: Agent::Codex,
+            workspace_mode: WorkspaceMode::Copy,
+            previous_job_id: None,
+            allow_local_changes: false,
+        };
+        let mut inner = Inner {
+            store: Some(Store::default()),
+            ..Inner::default()
+        };
+        let scope = || Some(("run-id".into(), "approved-commit".into()));
+        let enqueue = |inner: &mut Inner| {
+            enqueue_codex(inner, &path, request(), "D:/fixture".into(), false, scope()).unwrap()
+        };
+        let (first, start) = enqueue(&mut inner);
+        assert!(start.is_some());
+        assert_eq!(first.id, action_id);
+        assert_eq!(first.asaba_run_id.as_deref(), Some("run-id"));
+        assert_eq!(first.base.as_deref(), Some("approved-commit"));
+        assert!(enqueue(&mut inner).1.is_none());
+        let store = read_json::<Store>(&path).unwrap();
+        assert_eq!(store.jobs.len(), 1);
+        let mut restarted = Inner {
+            store: Some(store),
+            ..Inner::default()
+        };
+        assert!(enqueue(&mut restarted).1.is_none());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
     fn clone_uses_committed_files_and_has_no_origin() {
         struct Fixture(PathBuf);
         impl Drop for Fixture {
@@ -1066,7 +1256,7 @@ mod tests {
             std::fs::write(&original, "unsaved change").unwrap();
             std::fs::write(source.join("untracked.txt"), "private draft").unwrap();
 
-            let base = prepare_workspace(&source, &workspace).await.unwrap();
+            let base = prepare_workspace(&source, &workspace, None).await.unwrap();
             assert_eq!(base, git(&workspace, &["rev-parse", "HEAD"]).await.unwrap());
             let candidate = workspace.join("sample.txt");
             assert_eq!(std::fs::read_to_string(&candidate).unwrap(), "committed");
