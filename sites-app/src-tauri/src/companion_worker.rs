@@ -14,14 +14,8 @@ use tauri::{Emitter, Manager};
 use tokio::{process::Command, sync::watch};
 use uuid::Uuid;
 
-#[path = "companion_worker_career.rs"]
-mod career;
 #[path = "companion_worker_codex.rs"]
 mod codex;
-#[path = "companion_worker_document.rs"]
-mod document;
-#[path = "companion_worker_research.rs"]
-mod research;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,12 +73,13 @@ pub(crate) struct Job {
     progress: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     report: Option<serde_json::Value>,
+    // Keep legacy inputs in saved jobs while history displays their reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    research: Option<research::Research>,
+    research: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    document: Option<document::Document>,
+    document: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    career: Option<career::Career>,
+    career: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     career_research: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -687,235 +682,6 @@ fn enqueue_codex(
     Ok((job, Some(rx)))
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ReadonlyRequest<T> {
-    request_id: String,
-    project_id: Option<String>,
-    input: T,
-}
-
-#[tauri::command]
-pub(crate) fn asaba_research(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    mut request: ReadonlyRequest<research::Research>,
-) -> Result<String, String> {
-    access(&window)?;
-    research::validate(&request.input)?;
-    request.input.clear_checkpoint();
-    let title = clip(&request.input.topic, 100);
-    start_readonly(
-        &app,
-        request.request_id,
-        request.project_id,
-        title,
-        Some(request.input),
-        None,
-        None,
-    )
-}
-
-#[tauri::command]
-pub(crate) async fn asaba_check_document(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    request: ReadonlyRequest<document::Document>,
-) -> Result<String, String> {
-    access(&window)?;
-    document::validate(&request.input)?;
-    start_readonly(
-        &app,
-        request.request_id,
-        request.project_id,
-        request.input.title(),
-        None,
-        Some(request.input),
-        None,
-    )
-}
-
-#[tauri::command]
-pub(crate) fn asaba_career(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
-    mut request: ReadonlyRequest<career::CareerRequest>,
-) -> Result<String, String> {
-    if window.label() != "main" {
-        return Err("请通过工作台确认调研范围。".into());
-    }
-    career::validate(&request.input)?;
-    request.input.research.clear_checkpoint();
-    let title = format!("求职路线 · {}", clip(&request.input.research.topic, 75));
-    start_readonly(
-        &app,
-        request.request_id,
-        request.project_id,
-        title,
-        Some(request.input.research),
-        None,
-        Some(request.input.plan),
-    )
-}
-
-fn start_readonly(
-    app: &tauri::AppHandle,
-    id: String,
-    project_id: Option<String>,
-    title: String,
-    research: Option<research::Research>,
-    document: Option<document::Document>,
-    career: Option<career::Career>,
-) -> Result<String, String> {
-    Uuid::parse_str(&id).map_err(|_| "委托编号无效")?;
-    let project_id = project_id.unwrap_or_default();
-    if project_id.len() > 300 {
-        return Err("项目编号无效".into());
-    }
-    let agent = if career.is_some() {
-        Agent::Career
-    } else if research.is_some() {
-        Agent::Research
-    } else {
-        Agent::Document
-    };
-    let scheduled = with_state(app, |inner, path| {
-        let current = inner.store.as_ref().unwrap();
-        if let Some(job) = current.jobs.iter().find(|job| job.id == id) {
-            if job.agent != agent {
-                return Err("委托编号已使用。".into());
-            }
-            return Ok(None);
-        }
-        let mut career = career;
-        let project_snapshot = career
-            .as_mut()
-            .and_then(|plan| plan.project_snapshot.take());
-        let job = Job {
-            id: id.clone(),
-            note_id: String::new(),
-            project_id,
-            title,
-            description: research
-                .as_ref()
-                .map(|input| input.topic.clone())
-                .unwrap_or_default(),
-            repository: String::new(),
-            agent,
-            workspace_mode: WorkspaceMode::Copy,
-            had_local_changes: false,
-            previous_job_id: None,
-            base: None,
-            session_id: None,
-            workspace_id: None,
-            run_id: None,
-            asaba_run_id: None,
-            updated_at: chrono::Utc::now().to_rfc3339(),
-            attempt: 0,
-            state: "queued".into(),
-            summary: None,
-            commands: vec![],
-            diff: None,
-            error: None,
-            progress: None,
-            report: None,
-            research,
-            document,
-            career,
-            career_research: None,
-            project_snapshot,
-        };
-        let mut next = current.clone();
-        next.jobs.push(job.clone());
-        write_json(path, &next)?;
-        inner.store = Some(next);
-        let (tx, rx) = watch::channel(false);
-        inner.cancellation.insert(id.clone(), tx);
-        Ok(Some((job, rx)))
-    })?;
-    if let Some((job, rx)) = scheduled {
-        spawn_readonly(app, job, rx);
-    }
-    Ok(id)
-}
-
-fn retry_readonly(app: &tauri::AppHandle, id: &str) -> Result<(), String> {
-    let scheduled = with_state(app, |inner, path| {
-        if inner.cancellation.contains_key(id) {
-            return Ok(None);
-        }
-        let mut next = inner.store.as_ref().unwrap().clone();
-        let job = next
-            .jobs
-            .iter_mut()
-            .find(|job| job.id == id)
-            .ok_or("委托不存在")?;
-        if job.agent == Agent::Codex
-            || !matches!(job.state.as_str(), "failed" | "interrupted" | "cancelled")
-        {
-            return Err("该委托当前无法续做。".into());
-        }
-        job.state = "queued".into();
-        job.attempt += 1;
-        job.error = None;
-        job.progress = None;
-        job.updated_at = chrono::Utc::now().to_rfc3339();
-        let job = job.clone();
-        write_json(path, &next)?;
-        inner.store = Some(next);
-        let (tx, rx) = watch::channel(false);
-        inner.cancellation.insert(id.to_owned(), tx);
-        Ok(Some((job, rx)))
-    })?;
-    if let Some((job, rx)) = scheduled {
-        spawn_readonly(app, job, rx);
-    }
-    Ok(())
-}
-
-fn spawn_readonly(app: &tauri::AppHandle, job: Job, mut rx: watch::Receiver<bool>) {
-    let app = app.clone();
-    let _ = app.emit("asaba-jobs-changed", ());
-    tauri::async_runtime::spawn(async move {
-        let execute = async {
-            update(&app, &job.id, |job| job.state = "running".into())?;
-            match job.agent {
-                Agent::Research => research::run(&app, &job).await,
-                Agent::Document => document::run(&app, &job).await,
-                Agent::Career => career::run(&app, &job).await,
-                Agent::Codex => unreachable!(),
-            }
-        };
-        let cancel = rx.wait_for(|cancel| *cancel);
-        let result =
-            match futures_util::future::select(std::pin::pin!(cancel), std::pin::pin!(execute))
-                .await
-            {
-                futures_util::future::Either::Left(_) => None,
-                futures_util::future::Either::Right((result, _)) => Some(result),
-            };
-        let _ = update(&app, &job.id, |job| {
-            job.progress = None;
-            match result {
-                None => job.state = "cancelled".into(),
-                Some(Ok(report)) => {
-                    job.report = Some(report);
-                    job.state = "review".into();
-                }
-                Some(Err(error)) => {
-                    job.state = "failed".into();
-                    job.error = Some(clip(&error, 600));
-                }
-            }
-        });
-        let _ = with_state(&app, |inner, _| {
-            inner.cancellation.remove(&job.id);
-            Ok(())
-        });
-        let _ = app.emit("asaba-jobs-changed", ());
-    });
-}
-
 #[tauri::command]
 pub(crate) fn asaba_mark_archived(
     app: tauri::AppHandle,
@@ -1125,7 +891,6 @@ pub(crate) fn asaba_job_action(
                 .send(true)
                 .map_err(|_| "这笔委托已经结束。".into())
         }),
-        "retry" => retry_readonly(&app, &id),
         "reviewed" => update(&app, &id, |job| {
             if job.agent == Agent::Codex && job.state == "review" {
                 job.state = "reviewed".into();
@@ -1149,6 +914,23 @@ pub(crate) fn asaba_job_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_worker_jobs_keep_their_saved_report_and_input() {
+        let original = json!({
+            "id":"old", "noteId":"note", "projectId":"project", "title":"调研",
+            "description":"已有记录", "repository":"", "agent":"research",
+            "updatedAt":"2026-11-10", "state":"review", "commands":[],
+            "research":{"topic":"公开资料","extra":{"kept":true}},
+            "report":{"findings":[{"text":"已存结论","sourceIds":["s1"]}]}
+        });
+        let job: Job = serde_json::from_value(original.clone()).unwrap();
+        assert!(job.agent == Agent::Research);
+        let saved = serde_json::to_value(job).unwrap();
+        assert_eq!(saved["report"], original["report"]);
+        assert_eq!(saved["research"], original["research"]);
+        assert_eq!(saved["state"], "review");
+    }
 
     #[test]
     fn continuation_requires_the_same_note_and_directory_and_reads_legacy_sessions() {

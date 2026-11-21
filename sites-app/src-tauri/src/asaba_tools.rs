@@ -2,13 +2,14 @@ use crate::{asaba_profile, asaba_web_search, companion_codex::clip, companion_wo
 use chrono::{Days, Local, TimeZone};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::{sqlite::SqliteConnectOptions, Connection, Row, SqliteConnection};
+use sqlx::{pool::PoolConnection, Row, Sqlite, SqliteConnection};
+#[cfg(test)]
+use sqlx::{sqlite::SqliteConnectOptions, Connection};
 use std::{
     collections::{BTreeMap, HashSet},
     fs::File,
     io::{Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
-    time::Duration,
+    path::PathBuf,
 };
 use tauri::Manager;
 use uuid::Uuid;
@@ -335,7 +336,7 @@ impl ActionPlan {
             expected_project_updated_at: Some(expected),
         } = self
         {
-            if project_revision(&database_path(app)?, project_id).await? != *expected {
+            if project_revision(app, project_id).await? != *expected {
                 return Err("项目已变化，请重新生成建议。".into());
             }
         }
@@ -581,14 +582,19 @@ impl Tools<'_> {
                 let _: Empty = decode(value)?;
                 json!({"markdown":asaba_profile::profile(self.app).await?})
             }
-            "query_projects" => query_projects(&database_path(self.app)?, decode(value)?).await?,
+            "query_projects" => {
+                let mut db = acquire(self.app).await?;
+                query_projects(&mut db, decode(value)?).await?
+            }
             "search_notes" => {
                 let args: SearchInput = decode(value)?;
-                search_notes(&database_path(self.app)?, &checked(args.query, 128)?).await?
+                let mut db = acquire(self.app).await?;
+                search_notes(&mut db, &checked(args.query, 128)?).await?
             }
             "read_ambient_sensors" => {
                 let _: Empty = decode(value)?;
-                ambient(&database_path(self.app)?, Local::now()).await?
+                let mut db = acquire(self.app).await?;
+                ambient(&mut db, Local::now()).await?
             }
             "web_search" => {
                 let args: SearchInput = decode(value)?;
@@ -618,7 +624,7 @@ impl Tools<'_> {
                 let change = decode::<ProjectChange>(value)?.normalized()?;
                 let expected_project_updated_at =
                     if let ProjectChange::AddAction { project_id, .. } = &change {
-                        Some(project_revision(&database_path(self.app)?, project_id).await?)
+                        Some(project_revision(self.app, project_id).await?)
                     } else {
                         None
                     };
@@ -664,21 +670,22 @@ impl Tools<'_> {
     }
 }
 
-pub(super) fn database_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    Ok(app
-        .path()
-        .app_config_dir()
-        .map_err(|_| "无法定位本机资料库。")?
-        .join("mind-garden.db"))
+async fn acquire(app: &tauri::AppHandle) -> Result<PoolConnection<Sqlite>, String> {
+    let databases = app.state::<tauri_plugin_sql::DbInstances>();
+    crate::database::acquire(&databases)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| "本机资料库尚未打开。".into())
 }
 
-async fn open_readonly(path: &Path) -> Result<SqliteConnection, String> {
+#[cfg(test)]
+async fn open_readonly(path: &std::path::Path) -> Result<SqliteConnection, String> {
     let mut options = SqliteConnectOptions::new()
         .filename(path)
         .read_only(true)
         .create_if_missing(false)
         .pragma("query_only", "ON")
-        .busy_timeout(Duration::from_secs(2));
+        .busy_timeout(std::time::Duration::from_secs(2));
     if cfg!(windows) {
         options = options.serialized(true).statement_cache_capacity(0);
     }
@@ -705,19 +712,23 @@ async fn has_table(db: &mut SqliteConnection, table: &str) -> Result<bool, Strin
 }
 
 pub(super) async fn read_receipt(
-    path: &Path,
+    app: &tauri::AppHandle,
     action_id: &str,
 ) -> Result<Option<PersistedRef>, String> {
-    if !path.try_exists().map_err(|_| "无法访问本机资料库。")? {
-        return Ok(None);
-    }
-    let mut db = open_readonly(path).await?;
-    if !has_table(&mut db, "app_meta").await? {
+    let mut db = acquire(app).await?;
+    read_receipt_from(&mut db, action_id).await
+}
+
+async fn read_receipt_from(
+    db: &mut SqliteConnection,
+    action_id: &str,
+) -> Result<Option<PersistedRef>, String> {
+    if !has_table(&mut *db, "app_meta").await? {
         return Ok(None);
     }
     let record: Option<String> = sqlx::query_scalar("SELECT value FROM app_meta WHERE key=?")
         .bind(format!("asaba_agent_action:{action_id}"))
-        .fetch_optional(&mut db)
+        .fetch_optional(&mut *db)
         .await
         .map_err(db_error)?;
     record
@@ -725,13 +736,13 @@ pub(super) async fn read_receipt(
         .transpose()
 }
 
-async fn project_revision(path: &Path, id: &str) -> Result<String, String> {
-    let mut db = open_readonly(path).await?;
+async fn project_revision(app: &tauri::AppHandle, id: &str) -> Result<String, String> {
+    let mut db = acquire(app).await?;
     sqlx::query_scalar(
         "SELECT updated_at FROM projects WHERE id=? AND status='active' AND is_draft=0",
     )
     .bind(id)
-    .fetch_optional(&mut db)
+    .fetch_optional(&mut *db)
     .await
     .map_err(db_error)?
     .ok_or_else(|| "项目已不可用，请重新生成建议。".into())
@@ -764,8 +775,7 @@ async fn project_rows(
     Ok(rows.into_iter().map(parse_json).collect())
 }
 
-async fn query_projects(path: &Path, args: ProjectsInput) -> Result<Value, String> {
-    let mut db = open_readonly(path).await?;
+async fn query_projects(db: &mut SqliteConnection, args: ProjectsInput) -> Result<Value, String> {
     let id = args
         .project_id
         .map(|value| checked(value, 300))
@@ -786,26 +796,26 @@ async fn query_projects(path: &Path, args: ProjectsInput) -> Result<Value, Strin
     .bind(&query)
     .bind(&query)
     .bind(&query)
-    .fetch_all(&mut db)
+    .fetch_all(&mut *db)
     .await
     .map_err(db_error)?;
     let mut result = Vec::new();
     for row in rows {
         let id: String = row.get("id");
         let milestones = project_rows(
-            &mut db,
+            &mut *db,
             "SELECT json_object('id',id,'title',substr(title,1,160),
             'definitionOfDone',substr(definition_of_done,1,240),'status',status,'dueDate',due_date)
              FROM project_milestones WHERE project_id=? ORDER BY sort_order,id LIMIT 8",
             &id,
         )
         .await?;
-        let tasks = project_rows(&mut db, "SELECT json_object('id',id,'title',substr(title,1,160),'milestoneId',milestone_id,
+        let tasks = project_rows(&mut *db, "SELECT json_object('id',id,'title',substr(title,1,160),'milestoneId',milestone_id,
             'status',status,'dueDate',due_date,'currentFocus',substr(current_focus,1,160),
             'waitingFor',substr(waiting_for,1,160),'resumeAction',substr(resume_action,1,160))
              FROM project_tasks WHERE project_id=? AND deleted_at IS NULL AND status IN ('next','waiting')
              ORDER BY CASE status WHEN 'next' THEN 0 ELSE 1 END,sort_order,id LIMIT 8", &id).await?;
-        let logs = project_rows(&mut db, "SELECT json_object('taskId',task_id,'kind',kind,'body',substr(body,1,240),'createdAt',created_at)
+        let logs = project_rows(&mut *db, "SELECT json_object('taskId',task_id,'kind',kind,'body',substr(body,1,240),'createdAt',created_at)
              FROM project_logs WHERE project_id=? ORDER BY created_at DESC,id DESC LIMIT 4", &id).await?;
         result.push(json!({"id":id,"title":clip(&row.get::<String,_>("title"),160),"outcome":clip(&row.get::<String,_>("outcome"),500),
             "status":row.get::<String,_>("status"),"planningMode":row.get::<String,_>("planning_mode"),
@@ -814,12 +824,11 @@ async fn query_projects(path: &Path, args: ProjectsInput) -> Result<Value, Strin
     Ok(json!({"projects":result}))
 }
 
-async fn search_notes(path: &Path, query: &str) -> Result<Value, String> {
-    let mut db = open_readonly(path).await?;
+async fn search_notes(db: &mut SqliteConnection, query: &str) -> Result<Value, String> {
     let has_project: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info('articles') WHERE name='project_id')",
     )
-    .fetch_one(&mut db)
+    .fetch_one(&mut *db)
     .await
     .map_err(db_error)?;
     let project = if has_project { "a.project_id" } else { "NULL" };
@@ -834,12 +843,12 @@ async fn search_notes(path: &Path, query: &str) -> Result<Value, String> {
     )
     };
     let mut notes = Vec::new();
-    if has_table(&mut db, "articles_fts").await? {
+    if has_table(&mut *db, "articles_fts").await? {
         let phrase = format!("\"{}\"", query.replace('"', "\"\""));
         notes = sqlx::query_scalar::<_, String>(&output(true))
             .bind(query)
             .bind(phrase)
-            .fetch_all(&mut db)
+            .fetch_all(&mut *db)
             .await
             .unwrap_or_default();
     }
@@ -847,7 +856,7 @@ async fn search_notes(path: &Path, query: &str) -> Result<Value, String> {
         for row in sqlx::query_scalar::<_, String>(&output(false))
             .bind(query)
             .bind(like(query))
-            .fetch_all(&mut db)
+            .fetch_all(&mut *db)
             .await
             .map_err(db_error)?
         {
@@ -886,15 +895,14 @@ async fn cache(
     }))
 }
 
-async fn ambient(path: &Path, now: chrono::DateTime<Local>) -> Result<Value, String> {
-    let mut db = open_readonly(path).await?;
+async fn ambient(db: &mut SqliteConnection, now: chrono::DateTime<Local>) -> Result<Value, String> {
     let today = now.date_naive();
     let day = today.to_string();
     let since = today
         .checked_sub_days(Days::new(6))
         .ok_or("日期超出范围。")?
         .to_string();
-    let focus = if has_table(&mut db, "focus_sessions").await? {
+    let focus = if has_table(&mut *db, "focus_sessions").await? {
         let midnight = today
             .and_hms_opt(0, 0, 0)
             .and_then(|time| Local.from_local_datetime(&time).earliest())
@@ -902,20 +910,20 @@ async fn ambient(path: &Path, now: chrono::DateTime<Local>) -> Result<Value, Str
             .to_rfc3339();
         Some(sqlx::query_scalar::<_,i64>("SELECT coalesce(sum(duration_seconds),0) FROM focus_sessions
              WHERE ended_at IS NOT NULL AND duration_seconds>0 AND julianday(started_at)>=julianday(?) AND julianday(started_at)<=julianday(?)")
-            .bind(midnight).bind(now.to_rfc3339()).fetch_one(&mut db).await.map_err(db_error)?)
+            .bind(midnight).bind(now.to_rfc3339()).fetch_one(&mut *db).await.map_err(db_error)?)
     } else {
         None
     };
     let mut health = BTreeMap::<String, Value>::new();
-    if has_table(&mut db, "health_daily_logs").await? {
+    if has_table(&mut *db, "health_daily_logs").await? {
         let minutes: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pragma_table_info('health_daily_logs') WHERE name='sleep_minutes')")
-            .fetch_one(&mut db).await.map_err(db_error)?;
+            .fetch_one(&mut *db).await.map_err(db_error)?;
         let sql = format!("SELECT log_date,steps,sleep_start,sleep_end,{} AS minutes FROM health_daily_logs WHERE log_date BETWEEN ? AND ?",
             if minutes { "sleep_minutes" } else { "NULL" });
         for row in sqlx::query(&sql)
             .bind(&since)
             .bind(&day)
-            .fetch_all(&mut db)
+            .fetch_all(&mut *db)
             .await
             .map_err(db_error)?
         {
@@ -924,13 +932,13 @@ async fn ambient(path: &Path, now: chrono::DateTime<Local>) -> Result<Value, Str
                 "sleepMinutes":row.get::<Option<i64>,_>("minutes")}));
         }
     }
-    if has_table(&mut db, "health_xiaomi_days").await? {
+    if has_table(&mut *db, "health_xiaomi_days").await? {
         for row in sqlx::query(
             "SELECT log_date,state_json FROM health_xiaomi_days WHERE log_date BETWEEN ? AND ?",
         )
         .bind(&since)
         .bind(&day)
-        .fetch_all(&mut db)
+        .fetch_all(&mut *db)
         .await
         .map_err(db_error)?
         {
@@ -955,12 +963,12 @@ async fn ambient(path: &Path, now: chrono::DateTime<Local>) -> Result<Value, Str
             entry["xiaomiSyncedAt"] = raw["syncedAt"].clone();
         }
     }
-    let weather = if has_table(&mut db, "dashboard_preferences").await? {
+    let weather = if has_table(&mut *db, "dashboard_preferences").await? {
         let location: Option<(Option<f64>,Option<f64>,String)> = sqlx::query_as(
             "SELECT latitude,longitude,timezone FROM dashboard_preferences WHERE id=1 AND weather_enabled=1")
-            .fetch_optional(&mut db).await.map_err(db_error)?;
+            .fetch_optional(&mut *db).await.map_err(db_error)?;
         if let Some((Some(lat), Some(lon), timezone)) = location {
-            cache(&mut db, &format!("weather:{lat:.4}:{lon:.4}"), now).await?.map(|cached| {
+            cache(&mut *db, &format!("weather:{lat:.4}:{lon:.4}"), now).await?.map(|cached| {
                 let data = &cached["data"];
                 let forecast = data["daily"].as_array().and_then(|days| days.iter().find(|value| value["date"] == day));
                 let current = data["current"]["time"].as_str().filter(|value| value.starts_with(&day)).map(|_| data["current"].clone());
@@ -972,7 +980,7 @@ async fn ambient(path: &Path, now: chrono::DateTime<Local>) -> Result<Value, Str
     } else {
         None
     };
-    let brief = cache(&mut db, "aihot:brief", now).await?.map(|cached| {
+    let brief = cache(&mut *db, "aihot:brief", now).await?.map(|cached| {
         let data = &cached["data"];
         let daily = (data["daily"]["date"] == day).then(|| data["daily"].clone());
         let items: Vec<_> = data["items"].as_array().into_iter().flatten()
@@ -1254,7 +1262,6 @@ mod tests {
         let path = std::env::temp_dir().join(format!("asaba-{}.db", Uuid::new_v4()));
         runtime.block_on(async {
             assert!(open_readonly(&path).await.is_err());
-            assert!(read_receipt(&path,"action").await.unwrap().is_none());
             assert!(!path.exists());
             let mut fixture = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path).create_if_missing(true)).await.unwrap();
             fixture.execute("CREATE TABLE articles(id,title,collection,summary,body,tags_json,updated_at,deleted_at);
@@ -1286,21 +1293,21 @@ mod tests {
             fixture.close().await.unwrap();
             let mut connection = open_readonly(&path).await.unwrap();
             assert!(connection.execute("CREATE TABLE cant_write(x)").await.is_err());
-            connection.close().await.unwrap();
-            let found = search_notes(&path, "中文").await.unwrap();
+            let found = search_notes(&mut connection, "中文").await.unwrap();
             assert_eq!(found["notes"].as_array().unwrap().len(),1);
             assert_eq!(found["notes"][0]["id"],"n");
-            let reading = ambient(&path, Local.with_ymd_and_hms(2026,11,21,12,0,0).unwrap()).await.unwrap();
+            let reading = ambient(&mut connection, Local.with_ymd_and_hms(2026,11,21,12,0,0).unwrap()).await.unwrap();
             assert_eq!(reading["health"]["2026-11-21"]["steps"],100);
             assert!(reading["health"]["2026-11-21"]["sleepMinutes"].is_null());
             assert_eq!(reading["focusSeconds"],300);
             assert_eq!(reading["aiBrief"]["stale"],true);
             assert!(reading["weather"].is_null());
-            let projects = query_projects(&path, ProjectsInput { project_id:None,query:None }).await.unwrap();
+            let projects = query_projects(&mut connection, ProjectsInput { project_id:None,query:None }).await.unwrap();
             assert_eq!(projects["projects"][0]["actions"].as_array().unwrap().len(),1);
             assert_eq!(projects["projects"][0]["actions"][0]["id"],"t");
             assert_eq!(projects["projects"][0]["logs"][0]["body"],"新日志");
-            assert_eq!(read_receipt(&path,"action").await.unwrap(),Some(PersistedRef::Note{id:"notes/asaba-action".into()}));
+            assert_eq!(read_receipt_from(&mut connection,"action").await.unwrap(),Some(PersistedRef::Note{id:"notes/asaba-action".into()}));
+            connection.close().await.unwrap();
         });
         std::fs::remove_file(path).unwrap();
     }

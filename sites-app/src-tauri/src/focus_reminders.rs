@@ -5,6 +5,7 @@ use std::time::Duration;
 use tauri::{Emitter, Manager};
 #[cfg(not(windows))]
 use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_sql::DbInstances;
 
 const INTERVAL_KEY: &str = "workspace_focus_reminder_minutes_v1";
 const LAST_KEY: &str = "workspace_focus_reminder_last_v1";
@@ -35,24 +36,6 @@ pub(crate) fn start_focus_reminder_monitor(app: tauri::AppHandle) {
             tokio::time::sleep(Duration::from_secs(15)).await;
         }
     });
-}
-
-async fn connect(app: &tauri::AppHandle) -> Result<Option<SqliteConnection>, String> {
-    let path = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| e.to_string())?
-        .join("mind-garden.db");
-    if !path.exists() {
-        return Ok(None);
-    }
-    SqliteConnection::connect(&format!(
-        "sqlite:{}",
-        path.to_string_lossy().replace('\\', "/")
-    ))
-    .await
-    .map(Some)
-    .map_err(|e| e.to_string())
 }
 
 fn reminder_due(
@@ -90,11 +73,15 @@ async fn save_last(
 }
 
 async fn check_focus_reminder(app: &tauri::AppHandle) -> Result<(), String> {
-    let Some(mut connection) = connect(app).await? else {
+    let databases = app.state::<DbInstances>();
+    let Some(mut connection) = crate::database::acquire(&databases)
+        .await
+        .map_err(|error| error.to_string())?
+    else {
         return Ok(());
     };
     let row = sqlx::query("SELECT id, label, started_at FROM focus_sessions WHERE ended_at IS NULL ORDER BY started_at DESC LIMIT 1")
-        .fetch_optional(&mut connection).await.map_err(|e| e.to_string())?;
+        .fetch_optional(&mut *connection).await.map_err(|e| e.to_string())?;
     let Some(row) = row else {
         return Ok(());
     };
@@ -107,7 +94,7 @@ async fn check_focus_reminder(app: &tauri::AppHandle) -> Result<(), String> {
     let values = sqlx::query("SELECT key, value FROM app_meta WHERE key IN (?, ?)")
         .bind(INTERVAL_KEY)
         .bind(LAST_KEY)
-        .fetch_all(&mut connection)
+        .fetch_all(&mut *connection)
         .await
         .map_err(|e| e.to_string())?;
     let mut minutes = 45;
@@ -233,12 +220,16 @@ pub(crate) async fn handle_notification_action(
     let Some(session_id) = session_id else {
         return crate::reveal_main_window(app);
     };
-    let Some(mut connection) = connect(app).await? else {
+    let databases = app.state::<DbInstances>();
+    let Some(mut connection) = crate::database::acquire(&databases)
+        .await
+        .map_err(|error| error.to_string())?
+    else {
         return Ok(());
     };
     let active = sqlx::query("SELECT id FROM focus_sessions WHERE id = ? AND ended_at IS NULL")
         .bind(session_id)
-        .fetch_optional(&mut connection)
+        .fetch_optional(&mut *connection)
         .await
         .map_err(|error| error.to_string())?;
     // An old Windows notification must never pause a later session.
@@ -287,12 +278,15 @@ pub(crate) async fn acknowledge_focus_reminder(
     app: tauri::AppHandle,
     session_id: String,
 ) -> Result<(), String> {
-    let Some(mut connection) = connect(&app).await? else {
+    let Some(mut connection) = crate::database::acquire(&app.state::<DbInstances>())
+        .await
+        .map_err(|error| error.to_string())?
+    else {
         return Ok(());
     };
     let active = sqlx::query("SELECT id FROM focus_sessions WHERE id = ? AND ended_at IS NULL")
         .bind(&session_id)
-        .fetch_optional(&mut connection)
+        .fetch_optional(&mut *connection)
         .await
         .map_err(|e| e.to_string())?;
     if active.is_some() {
@@ -305,12 +299,15 @@ pub(crate) async fn acknowledge_focus_reminder(
 pub(crate) async fn pending_focus_reminder(
     app: tauri::AppHandle,
 ) -> Result<Option<FocusReminderPayload>, String> {
-    let Some(mut connection) = connect(&app).await? else {
+    let Some(mut connection) = crate::database::acquire(&app.state::<DbInstances>())
+        .await
+        .map_err(|error| error.to_string())?
+    else {
         return Ok(None);
     };
     let value = sqlx::query("SELECT value FROM app_meta WHERE key = ?")
         .bind(LAST_KEY)
-        .fetch_optional(&mut connection)
+        .fetch_optional(&mut *connection)
         .await
         .map_err(|e| e.to_string())?
         .and_then(|row| row.try_get::<String, _>("value").ok());
@@ -322,7 +319,7 @@ pub(crate) async fn pending_focus_reminder(
     };
     let disabled = sqlx::query("SELECT value FROM app_meta WHERE key = ?")
         .bind(INTERVAL_KEY)
-        .fetch_optional(&mut connection)
+        .fetch_optional(&mut *connection)
         .await
         .map_err(|e| e.to_string())?
         .and_then(|row| row.try_get::<String, _>("value").ok())
@@ -333,7 +330,7 @@ pub(crate) async fn pending_focus_reminder(
     }
     let row = sqlx::query("SELECT label FROM focus_sessions WHERE id = ? AND ended_at IS NULL")
         .bind(&last.session_id)
-        .fetch_optional(&mut connection)
+        .fetch_optional(&mut *connection)
         .await
         .map_err(|e| e.to_string())?;
     Ok(row.map(|row| FocusReminderPayload {

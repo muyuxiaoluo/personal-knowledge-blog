@@ -15,10 +15,6 @@ export type CompanionContext = {
   brief?: { date: string; news: string[]; tip?: string } | null;
   activeFocus?: { id: string; taskId: string | null; projectId: string | null; label: string; startedAt: string } | null;
 };
-export type AsabaFocusCommand = {
-  id: string; operation: "start" | "stop"; label?: string; taskId?: string; projectId?: string;
-  sessionId?: string;
-};
 export type AsabaActivity = { application: string; continuousSeconds: number; idleSeconds: number; available: boolean };
 export type CompanionStatus = { enabled: boolean; collecting: boolean; thinking: boolean; checkedAt: string; error: string; records: CompanionEvidence[]; messages: CompanionMessage[]; context: CompanionContext; callsToday: number; dailyLimit: number; engineInstalled: boolean; keyConfigured: boolean };
 
@@ -34,9 +30,6 @@ export type AsabaJob = {
   progress?: string; report?: ResearchReport | DocumentReport | CareerReport; attempt?: number;
   careerResearch?: ResearchReport; projectSnapshot?: string;
   state: "queued" | "running" | "recovering" | "review" | "reviewed" | "completed" | "interrupted" | "cancelled" | "failed";
-};
-export type AsabaDelegation = Pick<AsabaJob, "noteId" | "projectId" | "title" | "description" | "repository"> & {
-  requestId: string; agent: "codex"; workspaceMode: AsabaJob["workspaceMode"]; previousJobId?: string; allowLocalChanges?: boolean;
 };
 export const asabaJobLabels: Record<AsabaJob["state"], string> = {
   queued: "准备副本", running: "排查中", recovering: "核对上次会话", review: "待复测", reviewed: "已查看",

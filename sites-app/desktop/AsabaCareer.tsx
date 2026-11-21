@@ -1,54 +1,8 @@
-import { useRef, useState, type FormEvent } from "react";
-import { careerRecruitmentBatch, careerResearchTopic, careerUnknown, type CareerReport, type CareerReview, type CareerScope } from "../app/asaba-career";
-import { needsResearchReview, researchQueries, type ResearchReport } from "../app/asaba-worker";
+import { useState, type FormEvent } from "react";
+import { careerUnknown, type CareerReport, type CareerReview } from "../app/asaba-career";
+import type { ResearchReport } from "../app/asaba-worker";
 import { Button, SelectMenu } from "./DesktopControls";
 import { openUrl } from "@tauri-apps/plugin-opener";
-
-export function AsabaCareerScope({ request, projects, suggested, busy, onStart }: {
-  request: string; projects: { id: string; title: string }[]; suggested: string | null; busy: boolean;
-  onStart: (id: string, scope: CareerScope) => void;
-}) {
-  const [direction, setDirection] = useState(() => careerResearchTopic(request));
-  const [region, setRegion] = useState("");
-  const [batch, setBatch] = useState(() => careerRecruitmentBatch(request));
-  const [projectId, setProjectId] = useState(suggested ?? "");
-  const [includeBackground, setIncludeBackground] = useState(false);
-  const [background, setBackground] = useState("");
-  const [checkedTopic, setCheckedTopic] = useState("");
-  const [queries, setQueries] = useState<string[]>([]);
-  const identity = useRef<{ key: string; id: string } | null>(null);
-  const topic = [direction.trim(), region.trim(), batch.trim(), "招聘岗位"].filter(Boolean).join(" ");
-  const checked = topic === checkedTopic;
-  const valid = direction.trim() && !needsResearchReview(topic);
-  function submit(event: FormEvent) {
-    event.preventDefault();
-    if (!valid || busy) return;
-    if (!checked) {
-      setCheckedTopic(topic);
-      setQueries(researchQueries(topic));
-      return;
-    }
-    const scope = { topic, queries: queries.map(query => query.trim()), projectId: projectId || null, background: includeBackground ? background.trim() : "" };
-    if (scope.queries.some(query => !query || needsResearchReview(query))) return;
-    const key = JSON.stringify(scope);
-    if (identity.current?.key !== key) identity.current = { key, id: crypto.randomUUID() };
-    onStart(identity.current.id, scope);
-  }
-  return <form className="asaba-form" onSubmit={submit}>
-    <label className="asaba-field">岗位方向<input value={direction} maxLength={96} onChange={event => setDirection(event.target.value)} placeholder="例如 ROS2 或机器人系统软件" required /></label>
-    <label className="asaba-field">地区（可选）<input value={region} maxLength={24} onChange={event => setRegion(event.target.value)} /></label>
-    <label className="asaba-field">招聘批次（可选）<input value={batch} maxLength={24} onChange={event => setBatch(event.target.value)} placeholder="例如 2027 年校招" /></label>
-    <SelectMenu label="路线归属" value={projectId} onChange={setProjectId} options={[{ value: "", label: "完成后可新建项目" }, ...projects.map(project => ({ value: project.id, label: project.title }))]} />
-    <label><input type="checkbox" checked={includeBackground} onChange={event => setIncludeBackground(event.target.checked)} /> 提供个人背景给规划模型比较</label>
-    {includeBackground && <label className="asaba-field">愿意提供给 DeepSeek 规划模型的背景<textarea value={background} maxLength={1500} onChange={event => setBackground(event.target.value)} placeholder="例如做过的项目、学过的技能或学历" /></label>}
-    {!includeBackground && <small>学历、经历和能力记录中的缺口会列为待验证。</small>}
-    {direction.trim() && !valid && <p role="status">请用可公开搜索的岗位关键词。个人背景可在上方单独填写。</p>}
-    {checked && <fieldset className="asaba-form"><legend>将发送的公开搜索词</legend>{queries.map((query, index) => <input
-      key={index} aria-label={`搜索词 ${index + 1}`} value={query} maxLength={128}
-      onChange={event => setQueries(items => items.map((item, i) => i === index ? event.target.value : item))} required />)}</fieldset>}
-    <Button type="submit" variant="primary" disabled={busy || !valid || (checked && queries.some(query => !query.trim() || needsResearchReview(query)))}>{checked ? "确认并开始后台规划" : "预览调研范围"}</Button>
-  </form>;
-}
 
 export function CareerSources({ report }: { report: ResearchReport }) {
   const [error, setError] = useState("");

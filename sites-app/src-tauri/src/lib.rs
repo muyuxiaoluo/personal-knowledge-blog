@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{Connection, Executor, SqliteConnection};
 #[cfg(desktop)]
 use std::{
     fs,
@@ -41,6 +40,7 @@ mod companion_tts;
 mod companion_worker;
 #[cfg(desktop)]
 mod dashboard;
+mod database;
 #[cfg(desktop)]
 mod deepseek;
 #[cfg(desktop)]
@@ -91,20 +91,24 @@ struct SqliteStatement {
 
 #[tauri::command]
 async fn execute_sqlite_transaction(
-    app: tauri::AppHandle,
+    databases: tauri::State<'_, tauri_plugin_sql::DbInstances>,
     statements: Vec<SqliteStatement>,
 ) -> Result<(), String> {
-    let path = app
-        .path()
-        .app_config_dir()
-        .map_err(|error| format!("无法定位资料库：{error}"))?
-        .join("mind-garden.db");
-    let url = format!("sqlite:{}", path.to_string_lossy().replace('\\', "/"));
-    let mut connection = SqliteConnection::connect(&url)
+    let mut connection = database::acquire(&databases)
         .await
-        .map_err(|error| format!("无法打开事务连接：{error}"))?;
-    connection
-        .execute("BEGIN IMMEDIATE")
+        .map_err(|error| format!("无法取得事务连接：{error}"))?
+        .ok_or("资料库尚未打开。")?;
+    write_sqlite_transaction(&mut connection, statements).await
+}
+
+async fn write_sqlite_transaction(
+    connection: &mut sqlx::SqliteConnection,
+    statements: Vec<SqliteStatement>,
+) -> Result<(), String> {
+    use sqlx::Connection;
+
+    let mut transaction = connection
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|error| format!("无法开始事务：{error}"))?;
 
@@ -122,23 +126,70 @@ async fn execute_sqlite_transaction(
                 }
                 Value::Number(value) => query.bind(value.as_f64().unwrap_or_default()),
                 Value::String(value) => query.bind(value),
-                _ => {
-                    let _ = connection.execute("ROLLBACK").await;
-                    return Err("事务参数包含不支持的数据类型。".into());
-                }
+                _ => return Err("事务参数包含不支持的数据类型。".into()),
             };
         }
-        if let Err(error) = query.execute(&mut connection).await {
-            let _ = connection.execute("ROLLBACK").await;
-            return Err(format!("事务写入失败，原数据已保留：{error}"));
-        }
+        query
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| format!("事务写入失败，原数据已保留：{error}"))?;
     }
 
-    connection
-        .execute("COMMIT")
+    transaction
+        .commit()
         .await
         .map_err(|error| format!("无法提交事务：{error}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod sqlite_transaction_tests {
+    use super::{write_sqlite_transaction, SqliteStatement};
+
+    #[test]
+    fn failed_commit_rolls_back_before_the_connection_is_reused() {
+        tauri::async_runtime::block_on(async {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .unwrap();
+            sqlx::query("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "CREATE TABLE child (parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let statement = || SqliteStatement {
+                sql: "INSERT INTO child VALUES (?)".into(),
+                bind_values: vec![1.into()],
+            };
+            let mut connection = pool.acquire().await.unwrap();
+            assert!(write_sqlite_transaction(&mut connection, vec![statement()])
+                .await
+                .unwrap_err()
+                .starts_with("无法提交事务"));
+            drop(connection);
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM child")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(count, 0);
+            sqlx::query("INSERT INTO parent VALUES (1)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let mut connection = pool.acquire().await.unwrap();
+            write_sqlite_transaction(&mut connection, vec![statement()])
+                .await
+                .unwrap();
+        });
+    }
 }
 
 #[cfg(desktop)]
@@ -427,7 +478,6 @@ pub fn run() {
             companion::asaba_recap,
             companion::asaba_cancel_recap,
             asaba::asaba_observation,
-            asaba::asaba_route,
             asaba::asaba_activity,
             asaba::asaba_shot,
             asaba::asaba_restore_source,
@@ -445,9 +495,6 @@ pub fn run() {
             companion_worker::asaba_polish_delegation,
             companion_worker::asaba_bind_repository,
             companion_worker::asaba_delegate,
-            companion_worker::asaba_research,
-            companion_worker::asaba_career,
-            companion_worker::asaba_check_document,
             companion_worker::asaba_mark_archived,
             companion_worker::asaba_job_action,
             work_observer::work_observer_status,

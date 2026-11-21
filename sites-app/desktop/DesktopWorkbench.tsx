@@ -1,5 +1,5 @@
-import { needsResearchReview, workerArchiveContent, type WorkerArchive } from "../app/asaba-worker";
-import { careerArchiveText, type CareerReport, type CareerReview, type CareerScope } from "../app/asaba-career";
+import { workerArchiveContent, type WorkerArchive } from "../app/asaba-worker";
+import { careerArchiveText, type CareerReport, type CareerReview } from "../app/asaba-career";
 import { CareerReviewDialog } from "./AsabaCareer";
 import { writeAsabaPlan } from "../app/save-asaba-plan";
 import { analyzeProjectProgress, buildAsabaPlanningInput, buildAsabaProgressInput, isHypotheticalProjectRequest, previewAsabaPlan, projectDelegationSource, readAuthorizedProjectEvidence, resolveProjectDecision, type AsabaAdjustmentRequest, type AsabaPlanningResult, type AsabaPlanSave, type AsabaProjectDecision } from "../app/asaba-planning";
@@ -51,10 +51,9 @@ import {
   loadCachedDeepSeekModels,
   loadDeepSeekModelSettings,
   resolveAvailableDeepSeekModel,
-  resolveDeepSeekModel,
   saveDeepSeekModelSettings,
 } from "../app/ai-model-settings";
-import { projectStatusCounts, projectWorkStatus } from "../app/project-selectors";
+import { projectStatusCounts } from "../app/project-selectors";
 import type { ProjectDetail, ProjectProposal, ProjectSummary, ProjectTask } from "../app/project-types";
 import type { Article, StoredArticle } from "../app/types";
 import {
@@ -94,7 +93,7 @@ import { DEFAULT_THEME_PALETTES } from "../app/desktop-theme-preferences";
 import { DESKTOP_FONT_PRESETS, type FontPresetId } from "./DesktopTypography";
 import { desktopApi } from "./integrationApi";
 import { ObserverIndicator } from "./WorkObserverIndicator";
-import type { AsabaFocusCommand, AsabaNote, CompanionAction } from "../app/companion-types";
+import type { AsabaNote, CompanionAction } from "../app/companion-types";
 import { AsabaShotPreview } from "./AsabaDetails";
 const CompanionBridge = lazy(async () => ({ default: (await import("./CompanionBridge")).CompanionBridge }));
 
@@ -957,19 +956,6 @@ export function DesktopWorkbench({
 
   const planningSaves = useRef(new Map<string, Promise<{ projectId?: string }>>());
 
-  async function readAsabaProjectProgress(projectId: string) {
-    await projectRepository.list();
-    const detail = await projectRepository.get(projectId);
-    if (!detail || detail.project.isDraft) throw new Error("所选项目已不可用。");
-    const { next, waiting, recent } = projectWorkStatus(detail);
-    return {
-      title: detail.project.title, outcome: detail.project.outcome, status: detail.project.status,
-      recent: recent ? { title: recent.source, date: recent.at, text: recent.text } : null,
-      next: next ? [next.currentFocus || next.title] : [],
-      waiting: waiting.slice(0, 3).map(item => item.waitingFor ? item.title + " · " + item.waitingFor : item.title),
-    };
-  }
-
   async function planWithAsaba(rawRequest: string, projectId: string | null, authorizedNoteIds: string[] = [], milestoneId?: string | null): Promise<AsabaPlanningResult> {
     const request = rawRequest.trim();
     const authorizedProjectId = projectId;
@@ -1048,21 +1034,6 @@ export function DesktopWorkbench({
     await companionApi.markArchived(jobId, projectId);
     await Promise.all([refreshProjects(), refreshWork()]);
     setProjectWeekRevision(value => value + 1);
-  }
-
-  async function startAsabaCareer(id: string, scope: CareerScope) {
-    if (!scope.topic.trim() || needsResearchReview(scope.topic) || !scope.queries.length ||
-        scope.queries.some(query => !query.trim() || needsResearchReview(query))) {
-      throw new Error("请核对将发送的公开搜索词。");
-    }
-    if ((await companionApi.attentionJobs()).some(job => job.id === id && job.agent === "career")) return;
-    const projectSnapshot = scope.projectId ? await projectRepository.careerSnapshot(scope.projectId) : null;
-    if (scope.projectId && !projectSnapshot) throw new Error("所选项目已不可用，请重新选择。");
-    const researchModel = resolveDeepSeekModel("research");
-    const planningModel = resolveDeepSeekModel("projectReplan");
-    await invoke("asaba_career", { request: { requestId: id, projectId: scope.projectId,
-      input: { research: { topic: scope.topic, queries: scope.queries, model: researchModel },
-        plan: { model: planningModel, background: scope.background, projectSnapshot } } } });
   }
 
   async function openCareerReview(jobId: string) {
@@ -1275,32 +1246,6 @@ export function DesktopWorkbench({
       showMessage(`本次投入 ${formatFocusDuration(stopped.durationSeconds)}，已经记录。`);
     } catch (error) {
       showMessage(error instanceof Error ? error.message : "无法结束专注");
-    }
-  }
-
-  async function companionFocus(command: AsabaFocusCommand) {
-    if (command.operation === "stop") {
-      const current = await workRepository.getActiveSession();
-      if (!current || current.id !== command.sessionId) throw new Error("当前投入已变化，请刷新后再结束。");
-      await workRepository.stopSession(current.id);
-      await refreshWork();
-      return;
-    }
-    if (command.operation !== "start") throw new Error("无法识别投入操作。");
-    if (command.taskId) {
-      const task = workspaceTasks.find(task => task.id === command.taskId && !["done", "cancelled", "waiting"].includes(task.status));
-      if (!task) throw new Error("这项行动目前无法开始。");
-      const session = await workRepository.startSession({ taskId: task.id, projectId: task.projectId, label: task.title });
-      setActiveSession(session);
-      setFocusSessions(current => [session, ...current.filter(item => item.id !== session.id)]);
-    } else {
-      const label = command.label?.trim();
-      if (!label || label.length > 120) throw new Error("请给这次投入写一个简短名字。");
-      const project = projects.find(project => project.id === command.projectId);
-      if (command.projectId && !project) throw new Error("项目已变化，请重新选择。");
-      const session = await workRepository.startSession({ label, projectId: project?.id || null });
-      setActiveSession(session);
-      setFocusSessions(current => [session, ...current.filter(item => item.id !== session.id)]);
     }
   }
 
@@ -1701,7 +1646,7 @@ export function DesktopWorkbench({
         initialProjectId={careerReview.projectId} initialSnapshot={careerReview.snapshot}
         projects={projects.filter(project => project.status === "active" && !project.isDraft)}
         onSnapshot={verifyCareerProject} onSave={saveCareerReview} onClose={() => setCareerReview(null)} />}
-      <Suspense fallback={null}><CompanionBridge projects={projects} tasks={workspaceTasks} articles={articles} dashboardRepository={dashboardRepository} dashboardPreferences={dashboardPreferences} activeSession={activeSession} onFocus={companionFocus} onError={showMessage} onSaveNote={saveAsabaNote} onPlan={planWithAsaba} onProjectProgress={readAsabaProjectProgress} onOpenAdjustment={openAsabaAdjustment} onOpenProjectDelegation={prepareProjectDelegation} onArchiveWorker={archiveAsabaWorker} onSavePlan={saveAsabaPlan} onStartCareer={startAsabaCareer} onCareerReview={openCareerReview} onAction={async (action: CompanionAction) => {
+      <Suspense fallback={null}><CompanionBridge projects={projects} tasks={workspaceTasks} articles={articles} dashboardRepository={dashboardRepository} dashboardPreferences={dashboardPreferences} activeSession={activeSession} onError={showMessage} onSaveNote={saveAsabaNote} onPlan={planWithAsaba} onOpenAdjustment={openAsabaAdjustment} onSavePlan={saveAsabaPlan} onCareerReview={openCareerReview} onAction={async (action: CompanionAction) => {
         if (action.kind === "prepare_note") {
           const note = await repository.get(action.id);
           if (!note) throw new Error("这篇笔记已不存在。");

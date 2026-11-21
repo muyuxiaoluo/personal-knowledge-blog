@@ -1,7 +1,9 @@
 use crate::{backup_dir, BackupPath};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, SqliteConnection};
+use sqlx::{
+    pool::PoolConnection, sqlite::SqliteConnectOptions, Connection, Sqlite, SqliteConnection,
+};
 use std::{
     collections::HashSet,
     fs::{self, File},
@@ -10,6 +12,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tauri::{Manager, WebviewWindow};
+use tauri_plugin_sql::DbInstances;
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 const BACKUP_FORMAT_VERSION: u32 = 1;
@@ -44,7 +47,7 @@ fn ensure_main_window(window: &WebviewWindow) -> Result<(), String> {
 fn database_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_config_dir()
-        .map(|path| path.join("mind-garden.db"))
+        .map(|path| path.join(crate::database::DATABASE_NAME))
         .map_err(|error| format!("无法定位资料库：{error}"))
 }
 
@@ -62,18 +65,17 @@ fn timestamp_millis() -> Result<u128, String> {
         .map_err(|error| format!("无法生成备份时间：{error}"))
 }
 
-fn sqlite_url(path: &Path) -> String {
-    format!("sqlite:{}", path.to_string_lossy().replace('\\', "/"))
-}
-
 async fn sqlite_integrity_check(path: &Path) -> Result<(), String> {
-    let mut connection = SqliteConnection::connect(&sqlite_url(path))
+    let options = SqliteConnectOptions::new().filename(path).read_only(true);
+    let mut connection = SqliteConnection::connect_with(&options)
         .await
         .map_err(|error| format!("无法打开备份中的资料库：{error}"))?;
-    let result: String = sqlx::query_scalar("PRAGMA integrity_check")
+    let integrity = sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
         .fetch_one(&mut connection)
-        .await
-        .map_err(|error| format!("无法检查 SQLite 完整性：{error}"))?;
+        .await;
+    let closed = connection.close().await;
+    let result = integrity.map_err(|error| format!("无法检查 SQLite 完整性：{error}"))?;
+    closed.map_err(|error| format!("无法关闭备份资料库：{error}"))?;
     if result.eq_ignore_ascii_case("ok") {
         Ok(())
     } else {
@@ -81,21 +83,16 @@ async fn sqlite_integrity_check(path: &Path) -> Result<(), String> {
     }
 }
 
-async fn create_sqlite_snapshot(source: &Path, target: &Path) -> Result<(), String> {
-    if !source.is_file() {
-        return Err("当前资料库不存在，无法创建备份。".into());
-    }
-    if target.exists() {
-        fs::remove_file(target).map_err(|error| format!("无法清理旧临时快照：{error}"))?;
-    }
-    let mut connection = SqliteConnection::connect(&sqlite_url(source))
-        .await
-        .map_err(|error| format!("无法打开当前资料库：{error}"))?;
+async fn create_sqlite_snapshot(
+    mut connection: PoolConnection<Sqlite>,
+    target: &Path,
+) -> Result<(), String> {
     sqlx::query("VACUUM INTO ?")
         .bind(target.to_string_lossy().as_ref())
-        .execute(&mut connection)
+        .execute(&mut *connection)
         .await
         .map_err(|error| format!("无法生成一致的 SQLite 快照：{error}"))?;
+    drop(connection);
     sqlite_integrity_check(target).await
 }
 
@@ -272,7 +269,11 @@ fn valid_payload_path(value: &str) -> bool {
         && parts[3][..2].eq_ignore_ascii_case(parts[2])
 }
 
-async fn create_bundle_at(app: &tauri::AppHandle, target: &Path) -> Result<(), String> {
+async fn create_bundle_at(
+    app: &tauri::AppHandle,
+    target: &Path,
+    connection: PoolConnection<Sqlite>,
+) -> Result<(), String> {
     let parent = target
         .parent()
         .ok_or_else(|| "备份目标目录无效。".to_string())?;
@@ -284,7 +285,7 @@ async fn create_bundle_at(app: &tauri::AppHandle, target: &Path) -> Result<(), S
     let snapshot = parent.join(format!(".mind-garden-{nonce}.sqlite.tmp"));
     let temporary = parent.join(format!(".mind-garden-{nonce}.mgbak.tmp"));
     let operation = async {
-        create_sqlite_snapshot(&database_path(app)?, &snapshot).await?;
+        create_sqlite_snapshot(connection, &snapshot).await?;
         let mut sources = vec![("database.sqlite".to_string(), snapshot.clone())];
         sources.extend(collect_attachment_files(app)?);
         let mut files = Vec::with_capacity(sources.len());
@@ -347,7 +348,11 @@ pub async fn create_backup_bundle(
     ensure_main_window(&window)?;
     let directory = backup_dir(&app);
     let target = directory.join(format!("mind-garden-{}.mgbak", timestamp_millis()?));
-    create_bundle_at(&app, &target).await?;
+    let connection = crate::database::acquire(&app.state::<DbInstances>())
+        .await
+        .map_err(|error| format!("无法访问当前资料库：{error}"))?
+        .ok_or("资料库尚未打开。")?;
+    create_bundle_at(&app, &target, connection).await?;
     Ok(BackupPath {
         path: target.to_string_lossy().into_owned(),
     })
@@ -496,40 +501,50 @@ pub(crate) async fn restore_backup_file(
         "mind-garden-before-restore-{}.mgbak",
         timestamp_millis()?
     ));
-    create_bundle_at(app, &safety).await?;
-
     let config_dir = database_path(app)?
         .parent()
         .ok_or_else(|| "资料库目录无效。".to_string())?
         .to_path_buf();
     let staging = config_dir.join(format!(".restore-{}", uuid::Uuid::new_v4()));
     let result: Result<(), String> = async {
-        if source.extension().and_then(|value| value.to_str()) == Some("mgbak") {
-            let manifest = verify_archive(source)?;
-            extract_bundle(source, &staging, &manifest)?;
-            let staged_database = staging.join("database.sqlite");
-            if !sqlite_header_is_valid(&staged_database)? {
-                return Err("备份中的数据库文件头无效。".into());
-            }
-            sqlite_integrity_check(&staged_database).await?;
-            let staged_attachments = staging.join("attachments");
-            if !staged_attachments.exists() {
-                fs::create_dir_all(&staged_attachments)
-                    .map_err(|error| format!("无法准备空附件库：{error}"))?;
-            }
-            install_database_and_attachments(app, &staged_database, Some(&staged_attachments))
-        } else {
-            if !sqlite_header_is_valid(source)? {
-                return Err("所选文件不是有效的 SQLite 备份。".into());
-            }
-            sqlite_integrity_check(source).await?;
-            fs::create_dir_all(&staging)
-                .map_err(|error| format!("无法创建恢复临时目录：{error}"))?;
-            let staged_database = staging.join("database.sqlite");
-            fs::copy(source, &staged_database)
-                .map_err(|error| format!("无法准备旧版恢复文件：{error}"))?;
-            install_database_and_attachments(app, &staged_database, None)
-        }
+        let staged_database = staging.join("database.sqlite");
+        let staged_attachments =
+            if source.extension().and_then(|value| value.to_str()) == Some("mgbak") {
+                let manifest = verify_archive(source)?;
+                extract_bundle(source, &staging, &manifest)?;
+                if !sqlite_header_is_valid(&staged_database)? {
+                    return Err("备份中的数据库文件头无效。".into());
+                }
+                sqlite_integrity_check(&staged_database).await?;
+                let staged_attachments = staging.join("attachments");
+                if !staged_attachments.exists() {
+                    fs::create_dir_all(&staged_attachments)
+                        .map_err(|error| format!("无法准备空附件库：{error}"))?;
+                }
+                Some(staged_attachments)
+            } else {
+                if !sqlite_header_is_valid(source)? {
+                    return Err("所选文件不是有效的 SQLite 备份。".into());
+                }
+                sqlite_integrity_check(source).await?;
+                fs::create_dir_all(&staging)
+                    .map_err(|error| format!("无法创建恢复临时目录：{error}"))?;
+                fs::copy(source, &staged_database)
+                    .map_err(|error| format!("无法准备旧版恢复文件：{error}"))?;
+                None
+            };
+
+        // Block new queries from the safety snapshot until file replacement completes.
+        let instances = app.state::<DbInstances>();
+        let databases = instances.0.write().await;
+        let pool = crate::database::pool(&databases).ok_or("资料库尚未打开。")?;
+        let connection = pool
+            .acquire()
+            .await
+            .map_err(|error| format!("无法访问当前资料库：{error}"))?;
+        create_bundle_at(app, &safety, connection).await?;
+        pool.close().await;
+        install_database_and_attachments(app, &staged_database, staged_attachments.as_deref())
     }
     .await;
     if staging.starts_with(&config_dir) {
@@ -540,7 +555,54 @@ pub(crate) async fn restore_backup_file(
 
 #[cfg(test)]
 mod tests {
-    use super::{hash_reader, BackupFileEntry, BackupManifest, BACKUP_FORMAT_VERSION};
+    use super::{
+        create_sqlite_snapshot, hash_reader, BackupFileEntry, BackupManifest, BACKUP_FORMAT_VERSION,
+    };
+
+    #[test]
+    fn writes_a_snapshot_from_the_live_connection_and_releases_the_snapshot_file() {
+        use sqlx::{sqlite::SqliteJournalMode, Connection};
+
+        tauri::async_runtime::block_on(async {
+            let directory =
+                std::env::temp_dir().join(format!("snapshot-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&directory).unwrap();
+            let source = directory.join("live.sqlite");
+            let target = directory.join("backup.sqlite");
+            let options = super::SqliteConnectOptions::new()
+                .filename(&source)
+                .create_if_missing(true)
+                .journal_mode(SqliteJournalMode::Wal);
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .unwrap();
+            sqlx::query("CREATE TABLE snapshot_probe AS SELECT 42 AS value")
+                .execute(&pool)
+                .await
+                .unwrap();
+            create_sqlite_snapshot(pool.acquire().await.unwrap(), &target)
+                .await
+                .unwrap();
+            let options = super::SqliteConnectOptions::new()
+                .filename(&target)
+                .read_only(true);
+            let mut snapshot = super::SqliteConnection::connect_with(&options)
+                .await
+                .unwrap();
+            let value: i64 = sqlx::query_scalar("SELECT value FROM snapshot_probe")
+                .fetch_one(&mut snapshot)
+                .await
+                .unwrap();
+            assert_eq!(value, 42);
+            snapshot.close().await.unwrap();
+            pool.close().await;
+            std::fs::remove_file(target).unwrap();
+            std::fs::remove_file(source).unwrap();
+            std::fs::remove_dir(directory).unwrap();
+        });
+    }
 
     #[test]
     fn hashes_streamed_backup_content() {

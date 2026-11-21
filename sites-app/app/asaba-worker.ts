@@ -1,4 +1,3 @@
-import type { ProjectSummary } from "./project-types";
 import type { AsabaJob } from "./companion-types";
 
 export type ResearchSource = {
@@ -15,53 +14,7 @@ export type DocumentReport = {
   issues: { location: string; property: string; actual: string; expected: string }[];
   manual: string[]; omitted: number; checked: number; nextAction: string;
 };
-export type ResearchInput = { topic: string; queries: string[]; model: string; background?: string };
-export type DocumentInput = { thesis: string; template: string };
-export type WorkerRequest<T> = { requestId: string; projectId: string | null; input: T };
 export type WorkerArchive = { jobId: string; projectId: string; action: string };
-
-const researchPrefix = /^(?:浅羽[，,：:\s]*)?(?:请\s*)?(?:帮我|请你|替我)?\s*(?:在网上|联网|后台)?\s*(?:查一查|查一下|查查|查找|调查|调研|搜集|搜索|搜一下|搜搜)\s*/u;
-const localQuestion = /项目(?:的)?(?:进度|进展|记录|积累|计划)|行动(?:的)?(?:进度|状态)|做到哪|做到了哪/u;
-const personal = /(?:我的(?:学历|毕业|简历|学校|电话|邮箱|联系方式|住址|健康|财务|身份|姓名)|结合我|根据我|我(?:的|是|在|于|读)|@[\w.-]+\.[A-Za-z]{2,}|\b1[3-9]\d{9}\b)/u;
-
-export function needsResearchReview(topic: string) {
-  return personal.test(topic) || /[\r\n]/.test(topic);
-}
-
-export function researchIntent(request: string) {
-  const trimmed = request.trim();
-  const prefix = trimmed.match(researchPrefix)?.[0];
-  if (!prefix || localQuestion.test(trimmed)) return null;
-  const topic = trimmed.slice(prefix.length).trim().slice(0, 400);
-  if (!topic) return null;
-  return needsResearchReview(topic) ? { topic: "", requiresReview: true } : { topic, requiresReview: false };
-}
-
-export function researchProject(topic: string, selected: string | null, projects: Array<Pick<ProjectSummary, "id" | "title" | "outcome"> & {
-  isDraft?: boolean; status: string; category?: ProjectSummary["category"];
-}>) {
-  const eligible = projects.filter(project => !project.isDraft && project.status !== "completed");
-  if (selected) return eligible.find(project => project.id === selected)?.id ?? null;
-  const named = eligible.filter(project => topic.includes(project.title));
-  if (named.length === 1) return named[0].id;
-  const career = eligible.filter(project => project.category === "career");
-  if (named.length === 0 && career.length === 1 && /岗位|招聘|求职|校招/.test(topic)
-    && /机器人|ROS2|SLAM/.test(topic) && /机器人|ROS2|SLAM/.test(career[0].title + career[0].outcome)) return career[0].id;
-  return null;
-}
-
-export function researchQueries(topic: string) {
-  const clean = topic.trim().replace(/\s+/g, " ");
-  const shorten = (value: string) => Array.from(value).slice(0, 128).join("");
-  const queries = [shorten(clean)];
-  if (/岗位|招聘|求职|职位|校招/i.test(clean)) {
-    queries.unshift(shorten("官方招聘 岗位职责 任职要求 " + clean));
-    if (/SLAM|ROS2|机器人/i.test(clean)) {
-      queries.push(shorten("招聘官网 定位 SLAM " + clean), shorten("招聘官网 C++ ROS2 系统软件 " + clean));
-    }
-  }
-  return [...new Set(queries.filter(Boolean))];
-}
 
 export function jobStatusLabel(job: AsabaJob) {
   if (job.agent === "codex") return null;

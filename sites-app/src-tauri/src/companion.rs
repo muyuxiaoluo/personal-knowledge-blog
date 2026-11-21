@@ -861,13 +861,14 @@ fn show_window(
     let pet = if let Some(window) = app.get_webview_window("companion") {
         window
     } else {
-        tauri::WebviewWindowBuilder::new(
+        let (width, height) = super::companion_stage::initial_size();
+        let window = tauri::WebviewWindowBuilder::new(
             app,
             "companion",
             tauri::WebviewUrl::App("index.html".into()),
         )
         .title("浅羽")
-        .inner_size(126., 150.)
+        .inner_size(width, height)
         .decorations(false)
         .shadow(false)
         .background_color(tauri::window::Color(0, 0, 0, 0))
@@ -877,9 +878,10 @@ fn show_window(
         .resizable(false)
         .visible(false)
         .build()
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        super::companion_stage::initialize(&window);
+        window
     };
-    super::companion_stage::remove_frame(&pet);
     super::companion_stage::show(pet, expanded, visible, dictate)
 }
 pub(crate) fn start(app: tauri::AppHandle) {

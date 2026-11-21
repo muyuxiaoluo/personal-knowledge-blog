@@ -102,7 +102,6 @@ type DesktopRuntime = {
   financeRepository: FinanceRepository;
   privateRepository: PrivateRepository;
   syncRepository: UniversalSyncRepository;
-  database: Database;
 };
 
 type TauriSqliteDatabase = Database & {
@@ -188,7 +187,6 @@ function initializeDesktopRuntime() {
           financeRepository,
           privateRepository,
           syncRepository,
-          database,
         },
         activeFocusId: activeFocusAtStartup?.id ?? null,
         displayName: preferences.displayName,
@@ -807,7 +805,6 @@ export function DesktopApp() {
     setBackingUp(true);
     setNotice({ tone: "quiet", text: "正在安全恢复本地备份…" });
     try {
-      await runtime.database.close();
       await invoke("restore_backup", { sourcePath: latest.path });
       await relaunch();
     } catch (error) {
@@ -815,7 +812,7 @@ export function DesktopApp() {
       setBackingUp(false);
       await confirm({
         title: "恢复没有完成",
-        description: <><p>{message}</p><p>资料库连接已经关闭，应用将立即重启以恢复正常使用。</p></>,
+        description: <><p>{message}</p><p>应用将立即重启并重新打开资料库。</p></>,
         confirmLabel: "立即重启",
         cancelLabel: "关闭提示",
         tone: "warning",

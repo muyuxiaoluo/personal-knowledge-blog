@@ -475,70 +475,65 @@ export class SqliteProjectRepository implements ProjectRepository {
     const direction = taskColumns.some((column) => column.name === "direction") ? "direction" : "'uncategorized'";
     const taskId = logColumns.some((column) => column.name === "task_id") ? "task_id" : "NULL";
     const logKind = logColumns.some((column) => column.name === "kind") ? "kind" : "'general'";
-    await this.database.execute("PRAGMA foreign_keys = OFF");
-    try {
-      const statements: SqliteStatement[] = [];
-      if (needsLogRebuild) statements.push({ sql: "ALTER TABLE project_logs RENAME TO project_logs_legacy" });
-      if (needsTaskRebuild) statements.push({ sql: "ALTER TABLE project_tasks RENAME TO project_tasks_legacy" });
-      if (needsTaskRebuild) statements.push(
-        { sql: `CREATE TABLE project_tasks (
-          id TEXT PRIMARY KEY NOT NULL,
-          project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
-          milestone_id TEXT REFERENCES project_milestones(id) ON DELETE SET NULL,
-          direction TEXT NOT NULL DEFAULT 'uncategorized',
-          title TEXT NOT NULL,
-          action_type TEXT NOT NULL DEFAULT 'organize',
-          definition_of_done TEXT NOT NULL DEFAULT '',
-          steps_json TEXT NOT NULL DEFAULT '[]',
-          current_focus TEXT NOT NULL DEFAULT '',
-          details TEXT NOT NULL DEFAULT '',
-          benefit TEXT NOT NULL DEFAULT '',
-          due_date TEXT NOT NULL DEFAULT '',
-          estimated_days INTEGER NOT NULL DEFAULT 0,
-          auto_schedule_paused INTEGER NOT NULL DEFAULT 0,
-          status TEXT NOT NULL,
-          waiting_for TEXT NOT NULL DEFAULT '',
-          resume_action TEXT NOT NULL DEFAULT '',
-          context TEXT NOT NULL DEFAULT 'anywhere',
-          sort_order INTEGER NOT NULL DEFAULT 0,
-          created_at TEXT NOT NULL,
-          updated_at TEXT NOT NULL,
-          completed_at TEXT,
-          deleted_at TEXT,
-          deleted_plan_json TEXT NOT NULL DEFAULT ''
-        )` },
-        { sql: `INSERT INTO project_tasks(
-          id, project_id, milestone_id, direction, title, action_type, definition_of_done, steps_json,
-          current_focus, details, benefit, due_date, estimated_days, auto_schedule_paused, status, waiting_for, resume_action, context,
-          sort_order, created_at, updated_at, completed_at, deleted_at, deleted_plan_json
-        ) SELECT id, project_id, milestone_id, ${direction}, title, action_type, definition_of_done, steps_json,
-          current_focus, details, benefit, due_date, estimated_days, auto_schedule_paused, status, waiting_for, resume_action, context,
-          sort_order, created_at, updated_at, completed_at, deleted_at, deleted_plan_json
-          FROM project_tasks_legacy` },
-      );
-      if (needsLogRebuild) statements.push(
-        { sql: `CREATE TABLE project_logs (
-          id TEXT PRIMARY KEY NOT NULL,
-          project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
-          task_id TEXT REFERENCES project_tasks(id) ON DELETE SET NULL,
-          kind TEXT NOT NULL DEFAULT 'general',
-          body TEXT NOT NULL,
-          created_at TEXT NOT NULL
-        )` },
-        { sql: `INSERT INTO project_logs(id, project_id, task_id, kind, body, created_at)
-          SELECT id, project_id, ${taskId}, ${logKind}, body, created_at FROM project_logs_legacy` },
-      );
-      if (needsLogRebuild) statements.push({ sql: "DROP TABLE project_logs_legacy" });
-      if (needsTaskRebuild) statements.push({ sql: "DROP TABLE project_tasks_legacy" });
-      statements.push(
-        { sql: "CREATE INDEX IF NOT EXISTS idx_project_tasks_project_status ON project_tasks(project_id, status, sort_order)" },
-        { sql: "CREATE INDEX IF NOT EXISTS idx_project_logs_project_created ON project_logs(project_id, created_at DESC)" },
-        { sql: "CREATE INDEX IF NOT EXISTS idx_project_logs_task_created ON project_logs(task_id, created_at DESC)" },
-      );
-      await executeSqliteTransaction(this.database, statements);
-    } finally {
-      await this.database.execute("PRAGMA foreign_keys = ON");
-    }
+    const statements: SqliteStatement[] = [];
+    if (needsLogRebuild) statements.push({ sql: "ALTER TABLE project_logs RENAME TO project_logs_legacy" });
+    if (needsTaskRebuild) statements.push({ sql: "ALTER TABLE project_tasks RENAME TO project_tasks_legacy" });
+    if (needsTaskRebuild) statements.push(
+      { sql: `CREATE TABLE project_tasks (
+        id TEXT PRIMARY KEY NOT NULL,
+        project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+        milestone_id TEXT REFERENCES project_milestones(id) ON DELETE SET NULL,
+        direction TEXT NOT NULL DEFAULT 'uncategorized',
+        title TEXT NOT NULL,
+        action_type TEXT NOT NULL DEFAULT 'organize',
+        definition_of_done TEXT NOT NULL DEFAULT '',
+        steps_json TEXT NOT NULL DEFAULT '[]',
+        current_focus TEXT NOT NULL DEFAULT '',
+        details TEXT NOT NULL DEFAULT '',
+        benefit TEXT NOT NULL DEFAULT '',
+        due_date TEXT NOT NULL DEFAULT '',
+        estimated_days INTEGER NOT NULL DEFAULT 0,
+        auto_schedule_paused INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        waiting_for TEXT NOT NULL DEFAULT '',
+        resume_action TEXT NOT NULL DEFAULT '',
+        context TEXT NOT NULL DEFAULT 'anywhere',
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        completed_at TEXT,
+        deleted_at TEXT,
+        deleted_plan_json TEXT NOT NULL DEFAULT ''
+      )` },
+      { sql: `INSERT INTO project_tasks(
+        id, project_id, milestone_id, direction, title, action_type, definition_of_done, steps_json,
+        current_focus, details, benefit, due_date, estimated_days, auto_schedule_paused, status, waiting_for, resume_action, context,
+        sort_order, created_at, updated_at, completed_at, deleted_at, deleted_plan_json
+      ) SELECT id, project_id, milestone_id, ${direction}, title, action_type, definition_of_done, steps_json,
+        current_focus, details, benefit, due_date, estimated_days, auto_schedule_paused, status, waiting_for, resume_action, context,
+        sort_order, created_at, updated_at, completed_at, deleted_at, deleted_plan_json
+        FROM project_tasks_legacy` },
+    );
+    if (needsLogRebuild) statements.push(
+      { sql: `CREATE TABLE project_logs (
+        id TEXT PRIMARY KEY NOT NULL,
+        project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+        task_id TEXT REFERENCES project_tasks(id) ON DELETE SET NULL,
+        kind TEXT NOT NULL DEFAULT 'general',
+        body TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )` },
+      { sql: `INSERT INTO project_logs(id, project_id, task_id, kind, body, created_at)
+        SELECT id, project_id, ${taskId}, ${logKind}, body, created_at FROM project_logs_legacy` },
+    );
+    if (needsLogRebuild) statements.push({ sql: "DROP TABLE project_logs_legacy" });
+    if (needsTaskRebuild) statements.push({ sql: "DROP TABLE project_tasks_legacy" });
+    statements.push(
+      { sql: "CREATE INDEX IF NOT EXISTS idx_project_tasks_project_status ON project_tasks(project_id, status, sort_order)" },
+      { sql: "CREATE INDEX IF NOT EXISTS idx_project_logs_project_created ON project_logs(project_id, created_at DESC)" },
+      { sql: "CREATE INDEX IF NOT EXISTS idx_project_logs_task_created ON project_logs(task_id, created_at DESC)" },
+    );
+    await executeSqliteTransaction(this.database, statements);
   }
 
   private async insertSeed(seed: ProjectSeed) {

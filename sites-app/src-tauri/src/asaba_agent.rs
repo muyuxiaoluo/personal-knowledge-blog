@@ -571,7 +571,7 @@ async fn receipt_matches(
     action_id: &str,
     reference: &PersistedRef,
 ) -> Result<bool, String> {
-    match asaba_tools::read_receipt(&asaba_tools::database_path(app)?, action_id).await? {
+    match asaba_tools::read_receipt(app, action_id).await? {
         Some(receipt) if receipt == *reference => Ok(true),
         Some(_) => Err("写入回执与确认动作不匹配。".into()),
         None => Ok(false),

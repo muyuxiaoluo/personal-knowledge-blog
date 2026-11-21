@@ -30,13 +30,12 @@ export function AsabaJobCard({ job, projects = [], onArchive, onCancel, onContin
     {job.progress && <p role="status">{job.progress}</p>}
     {(job.agent === "research" || job.agent === "document") && job.report && <AsabaWorkerReport job={job} projects={projects} onArchive={onArchive} />}
     {job.agent === "career" && research && <CareerSources report={research} />}
-    {career && !career.route && <p>目前缺少可核对的岗位样本。可以查看调研结果，再用更具体的范围重新发起。</p>}
+    {career && !career.route && <p>目前缺少可核对的岗位样本。可以查看已保留的调研结果。</p>}
     {career?.route && <p>{career.route.outcome}</p>}
     {career?.route && job.state === "review" && <Button size="small" variant="primary" onClick={() => {
       setOpenError("");
       void companionApi.openCareerReview(job.id).catch(error => setOpenError(String(error)));
     }}>查看并确认项目路线</Button>}
-    {job.agent !== "codex" && ["failed", "interrupted", "cancelled"].includes(job.state) && <Button size="small" onClick={() => void companionApi.jobAction(job.id, "retry").catch(error => setOpenError(String(error)))}>继续委托</Button>}
     {job.summary && <p>{job.summary}</p>}
     {job.error && <p>{job.error}</p>}
     {job.commands.length > 0 && <details><summary>实际执行的命令 · {job.commands.length}</summary><ul>{job.commands.map(command => <li key={command}>{command}</li>)}</ul></details>}

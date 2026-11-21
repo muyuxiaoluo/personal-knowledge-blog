@@ -1,9 +1,10 @@
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use sqlx::{Connection, Row, SqliteConnection};
+use sqlx::{Row, SqliteConnection};
 use std::time::Duration;
 use tauri::{Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_sql::DbInstances;
 
 const HEALTH_REMINDER_KEY: &str = "workspace_health_reminder_v1";
 const HEALTH_REMINDER_LAST_DATE_KEY: &str = "workspace_health_reminder_last_date_v3";
@@ -43,21 +44,16 @@ pub(crate) fn start_health_reminder_monitor(app: tauri::AppHandle) {
 }
 
 async fn check_health_reminder(app: &tauri::AppHandle) -> Result<(), String> {
-    let path = app
-        .path()
-        .app_config_dir()
-        .map_err(|error| format!("无法定位提醒资料库：{error}"))?
-        .join("mind-garden.db");
-    if !path.exists() {
-        return Ok(());
-    }
-    let url = format!("sqlite:{}", path.to_string_lossy().replace('\\', "/"));
-    let mut connection = SqliteConnection::connect(&url)
+    let databases = app.state::<DbInstances>();
+    let Some(mut connection) = crate::database::acquire(&databases)
         .await
-        .map_err(|error| format!("无法读取提醒资料库：{error}"))?;
+        .map_err(|error| format!("无法读取提醒资料库：{error}"))?
+    else {
+        return Ok(());
+    };
     let preference_json = sqlx::query("SELECT value FROM app_meta WHERE key = ? LIMIT 1")
         .bind(HEALTH_REMINDER_KEY)
-        .fetch_optional(&mut connection)
+        .fetch_optional(&mut *connection)
         .await
         .map_err(|error| format!("无法读取提醒设置：{error}"))?
         .and_then(|row| row.try_get::<String, _>("value").ok());
@@ -80,7 +76,7 @@ async fn check_health_reminder(app: &tauri::AppHandle) -> Result<(), String> {
     }
     let last_date = sqlx::query("SELECT value FROM app_meta WHERE key = ? LIMIT 1")
         .bind(HEALTH_REMINDER_LAST_DATE_KEY)
-        .fetch_optional(&mut connection)
+        .fetch_optional(&mut *connection)
         .await
         .map_err(|error| format!("无法读取提醒状态：{error}"))?
         .and_then(|row| row.try_get::<String, _>("value").ok());
@@ -93,7 +89,7 @@ async fn check_health_reminder(app: &tauri::AppHandle) -> Result<(), String> {
          FROM health_daily_logs WHERE log_date = ? LIMIT 1",
     )
     .bind(&today)
-    .fetch_optional(&mut connection)
+    .fetch_optional(&mut *connection)
     .await
     .map_err(|error| format!("无法读取今日健康记录：{error}"))?;
     let (sleep_missing, activity_missing) = missing_items(row.as_ref());
@@ -199,21 +195,16 @@ pub(crate) fn test_health_reminder(app: tauri::AppHandle) -> Result<(), String> 
 pub(crate) async fn take_pending_health_reminder(
     app: tauri::AppHandle,
 ) -> Result<Option<HealthReminderPayload>, String> {
-    let path = app
-        .path()
-        .app_config_dir()
-        .map_err(|error| format!("无法定位提醒资料库：{error}"))?
-        .join("mind-garden.db");
-    if !path.exists() {
-        return Ok(None);
-    }
-    let url = format!("sqlite:{}", path.to_string_lossy().replace('\\', "/"));
-    let mut connection = SqliteConnection::connect(&url)
+    let databases = app.state::<DbInstances>();
+    let Some(mut connection) = crate::database::acquire(&databases)
         .await
-        .map_err(|error| format!("无法读取提醒资料库：{error}"))?;
+        .map_err(|error| format!("无法读取提醒资料库：{error}"))?
+    else {
+        return Ok(None);
+    };
     let pending_json = sqlx::query("SELECT value FROM app_meta WHERE key = ? LIMIT 1")
         .bind(HEALTH_REMINDER_PENDING_KEY)
-        .fetch_optional(&mut connection)
+        .fetch_optional(&mut *connection)
         .await
         .map_err(|error| format!("无法读取待显示的健康提醒：{error}"))?
         .and_then(|row| row.try_get::<String, _>("value").ok());
@@ -232,7 +223,7 @@ pub(crate) async fn take_pending_health_reminder(
          FROM health_daily_logs WHERE log_date = ? LIMIT 1",
     )
     .bind(&today)
-    .fetch_optional(&mut connection)
+    .fetch_optional(&mut *connection)
     .await
     .map_err(|error| format!("无法复核今日健康记录：{error}"))?;
     let (sleep_missing, activity_missing) = missing_items(row.as_ref());
@@ -294,6 +285,44 @@ fn default_reminder_time() -> String {
 #[cfg(test)]
 mod tests {
     use super::{reminder_body, valid_reminder_time};
+    use crate::database::acquire;
+    use sqlx::sqlite::SqlitePoolOptions;
+    use tauri_plugin_sql::{DbInstances, DbPool};
+
+    #[test]
+    fn polling_reuses_the_loaded_pool_and_skips_it_after_close() {
+        tauri::async_runtime::block_on(async {
+            let databases = DbInstances::default();
+            assert!(acquire(&databases).await.unwrap().is_none());
+
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .unwrap();
+            databases
+                .0
+                .write()
+                .await
+                .insert("sqlite:mind-garden.db".into(), DbPool::Sqlite(pool.clone()));
+            sqlx::query("CREATE TEMP TABLE reminder_poll_probe (id INTEGER)")
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            for _ in 0..10 {
+                let mut connection = acquire(&databases).await.unwrap().unwrap();
+                let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reminder_poll_probe")
+                    .fetch_one(&mut *connection)
+                    .await
+                    .unwrap();
+                assert_eq!(rows, 0);
+            }
+
+            pool.close().await;
+            assert!(acquire(&databases).await.unwrap().is_none());
+        });
+    }
 
     #[test]
     fn validates_twenty_four_hour_times() {

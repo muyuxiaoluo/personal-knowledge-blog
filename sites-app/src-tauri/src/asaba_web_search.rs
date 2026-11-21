@@ -8,24 +8,22 @@ use url::Url;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Deserialize)]
-pub(super) struct Hit {
-    pub(super) url: String,
-    pub(super) title: String,
-    pub(super) snippet: Option<String>,
-    pub(super) summary: Option<String>,
-    pub(super) date: Option<String>,
-    #[serde(default)]
-    pub(super) authority: Option<i32>,
+struct Hit {
+    url: String,
+    title: String,
+    snippet: Option<String>,
+    summary: Option<String>,
+    date: Option<String>,
 }
 
 #[derive(Deserialize)]
-pub(super) struct Search {
-    pub(super) results: Vec<Hit>,
+struct Search {
+    results: Vec<Hit>,
 }
 
 #[derive(Deserialize)]
-pub(super) struct Page {
-    pub(super) content: String,
+struct Page {
+    content: String,
 }
 
 pub(super) fn public_url(value: &str) -> Option<String> {
@@ -49,7 +47,7 @@ pub(super) fn public_url(value: &str) -> Option<String> {
     Some(url.into())
 }
 
-pub(super) async fn request<T: DeserializeOwned>(
+async fn request<T: DeserializeOwned>(
     client: &Client,
     key: &str,
     endpoint: &str,

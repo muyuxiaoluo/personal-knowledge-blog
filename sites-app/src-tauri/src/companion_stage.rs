@@ -3,22 +3,41 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
-use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
+use tauri::{Emitter, Manager, PhysicalPosition, WebviewWindow};
 
 const PET_W: f64 = 126.;
 const PET_H: f64 = 150.;
 const GAP: f64 = 12.;
-const HOME: (f64, f64) = (264., 167.);
+const MARGIN: f64 = 6.;
+const PANEL_MAX: (f64, f64) = (350., 466.);
+const HOME: (f64, f64) = (286., 167.);
 const SMALLTALK: (f64, f64) = (176., 60.);
 
-pub(super) fn remove_frame(pet: &WebviewWindow) {
-    let _ = pet.set_shadow(false);
+#[cfg(windows)]
+const CANVAS: (f64, f64) = (
+    PET_W + GAP + PANEL_MAX.0 + MARGIN * 2.,
+    PANEL_MAX.1 + MARGIN * 2.,
+);
+
+pub(super) fn initial_size() -> (f64, f64) {
+    #[cfg(windows)]
+    return CANVAS;
+    #[cfg(not(windows))]
+    (PET_W, PET_H)
+}
+
+pub(super) fn initialize(pet: &WebviewWindow) {
+    if let Ok(mut scene) = pet.state::<PetStage>().0.lock() {
+        *scene = Scene::default();
+    }
     #[cfg(windows)]
     if let Ok(hwnd) = pet.hwnd() {
+        use windows::Win32::Foundation::HWND;
         use windows::Win32::Graphics::Dwm::{
             DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
             DWMWCP_DONOTROUND,
         };
+        let hwnd = HWND(hwnd.0);
         let border = 0xfffffffeu32;
         unsafe {
             let _ =
@@ -51,8 +70,11 @@ struct Scene {
     visible: bool,
     expanded: bool,
     speech: bool,
+    #[cfg(windows)]
     ignore_cursor: bool,
     layout: Layout,
+    #[cfg(windows)]
+    canvas: Option<Canvas>,
     idle_index: usize,
     next_idle: Instant,
     next_mood_check: Instant,
@@ -70,8 +92,11 @@ impl Default for Scene {
             visible: false,
             expanded: false,
             speech: false,
+            #[cfg(windows)]
             ignore_cursor: false,
             layout: Layout::default(),
+            #[cfg(windows)]
+            canvas: None,
             idle_index: 0,
             next_idle: now + Duration::from_secs(10),
             next_mood_check: now,
@@ -114,6 +139,15 @@ impl Scene {
     fn reset_idle(&mut self) {
         self.next_idle = Instant::now() + Duration::from_secs(30);
     }
+
+    #[cfg(windows)]
+    fn bubble_size(&self) -> Option<(f64, f64)> {
+        if self.expanded {
+            Some((self.layout.bubble_width, self.layout.bubble_height))
+        } else {
+            self.speech.then_some(SMALLTALK)
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -122,6 +156,58 @@ struct Area {
     top: f64,
     width: f64,
     height: f64,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct Canvas {
+    origin: PhysicalPosition<i32>,
+    scale: f64,
+    layout_area: Area,
+    anchor: (f64, f64),
+}
+
+#[cfg(windows)]
+fn fit_canvas(anchor: (f64, f64), work: Area, scale: f64) -> Canvas {
+    let right = work.left + work.width;
+    let bottom = work.top + work.height;
+    let width = CANVAS.0.min(work.width);
+    let height = CANVAS.1.min(work.height);
+    let px = anchor.0.clamp(work.left, (right - PET_W).max(work.left));
+    let py = anchor.1.clamp(work.top, (bottom - PET_H).max(work.top));
+    let left_room = px - work.left;
+    let right_room = right - px - PET_W;
+    let left = if left_room >= PANEL_MAX.0 + GAP + MARGIN || left_room >= right_room {
+        px + PET_W + MARGIN - width
+    } else {
+        px - MARGIN
+    }
+    .clamp(work.left, right - width);
+    let top = (py + PET_H + MARGIN - height).clamp(work.top, bottom - height);
+    let origin = physical_origin((left, top), scale);
+    Canvas {
+        origin,
+        scale,
+        layout_area: Area {
+            left: 0.,
+            top: 0.,
+            width,
+            height,
+        },
+        anchor: (px - origin.x as f64 / scale, py - origin.y as f64 / scale),
+    }
+}
+
+#[cfg(windows)]
+impl Canvas {
+    fn layout(self, bubble: Option<(f64, f64)>, speech: bool) -> Layout {
+        let (origin, _, mut layout) = place(self.anchor, self.layout_area, bubble, speech);
+        layout.pet_x += origin.0;
+        layout.pet_y += origin.1;
+        layout.bubble_x += origin.0;
+        layout.bubble_y += origin.1;
+        layout
+    }
 }
 
 fn place(
@@ -148,13 +234,13 @@ fn place(
     .clamp(area.left, (right - width).max(area.left));
     let by = (if speech { py + 8. } else { py + PET_H - height })
         .clamp(area.top, (bottom - height).max(area.top));
-    let wx = px.min((bx - 6.).max(area.left));
-    let wy = py.min((by - 6.).max(area.top));
+    let wx = px.min((bx - MARGIN).max(area.left));
+    let wy = py.min((by - MARGIN).max(area.top));
     (
         (wx, wy),
         (
-            (px + PET_W).max((bx + width + 6.).min(right)) - wx,
-            (py + PET_H).max((by + height + 6.).min(bottom)) - wy,
+            (px + PET_W).max((bx + width + MARGIN).min(right)) - wx,
+            (py + PET_H).max((by + height + MARGIN).min(bottom)) - wy,
         ),
         Layout {
             pet_x: px - wx,
@@ -168,6 +254,10 @@ fn place(
                 .clamp(19., (height - 19.).max(19.)),
         },
     )
+}
+
+fn physical_origin((x, y): (f64, f64), scale: f64) -> PhysicalPosition<i32> {
+    PhysicalPosition::new((x * scale).round() as i32, (y * scale).round() as i32)
 }
 
 fn position(
@@ -207,26 +297,48 @@ fn position(
             area.top + area.height - PET_H - 14.,
         )
     };
-    let (origin, size, layout) = place(anchor, area, bubble, scene.speech && !scene.expanded);
-    let dimensions = PhysicalSize::new(
-        (size.0 * scale).round() as u32,
-        (size.1 * scale).round() as u32,
-    );
-    if pet.inner_size().ok() != Some(dimensions) {
-        pet.set_size(dimensions)
-            .map_err(|error| error.to_string())?;
-    }
-    let origin = PhysicalPosition::new(
-        (origin.0 * scale).round() as i32,
-        (origin.1 * scale).round() as i32,
-    );
+    #[cfg(windows)]
+    let (origin, layout, canvas) = {
+        let canvas = fit_canvas(anchor, area, scale);
+        (canvas.origin, canvas.layout(bubble, scene.speech), canvas)
+    };
+    #[cfg(not(windows))]
+    let (origin, layout) = {
+        let (origin, size, layout) = place(anchor, area, bubble, scene.speech);
+        let dimensions = tauri::PhysicalSize::new(
+            (size.0 * scale).round() as u32,
+            (size.1 * scale).round() as u32,
+        );
+        if pet.inner_size().ok() != Some(dimensions) {
+            pet.set_size(dimensions)
+                .map_err(|error| error.to_string())?;
+        }
+        (physical_origin(origin, scale), layout)
+    };
     if current != origin {
         pet.set_position(origin)
             .map_err(|error| error.to_string())?;
     }
+    #[cfg(windows)]
+    {
+        scene.canvas = Some(canvas);
+    }
     scene.layout = layout;
     scene.placed = true;
     Ok(())
+}
+
+fn reflow(
+    pet: &WebviewWindow,
+    scene: &mut Scene,
+    bubble: Option<(f64, f64)>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    if let Some(canvas) = scene.canvas {
+        scene.layout = canvas.layout(bubble, scene.speech);
+        return Ok(());
+    }
+    position(pet, scene, bubble)
 }
 
 pub(super) fn show(
@@ -248,11 +360,7 @@ pub(super) fn show(
         scene.visible = visible;
         scene.reset_idle();
         if change {
-            let _ = position(&pet, &mut scene, expanded.then_some(HOME));
-        }
-        if scene.ignore_cursor {
-            let _ = pet.set_ignore_cursor_events(false);
-            scene.ignore_cursor = false;
+            let _ = reflow(&pet, &mut scene, expanded.then_some(HOME));
         }
         scene.emit(&pet);
         if visible {
@@ -308,17 +416,20 @@ pub(crate) async fn asaba_stage(
                 let speech = speech && !scene.expanded && scene.visible && !scene.busy;
                 if speech != scene.speech {
                     scene.speech = speech;
-                    if !scene.expanded {
-                        position(&window, &mut scene, speech.then_some(SMALLTALK))?;
+                    if scene.placed {
+                        reflow(&window, &mut scene, speech.then_some(SMALLTALK))?;
                     }
                 }
             }
             if let (true, Some(width), Some(height)) = (scene.expanded, width, height) {
                 if width.is_finite() && height.is_finite() {
-                    position(
+                    reflow(
                         &window,
                         &mut scene,
-                        Some((width.clamp(180., 350.), height.clamp(68., 466.))),
+                        Some((
+                            width.clamp(180., PANEL_MAX.0),
+                            height.clamp(68., PANEL_MAX.1),
+                        )),
                     )?;
                 }
             }
@@ -347,8 +458,17 @@ fn foreground_blocks_walk() -> bool {
     !activity.available || activity.idle_seconds >= 180
 }
 
-fn collapsed_click_through(over_pet: bool, point: (f64, f64), size: (f64, f64)) -> bool {
-    !over_pet && point.0 >= 0. && point.1 >= 0. && point.0 < size.0 && point.1 < size.1
+#[cfg(windows)]
+fn accepts_pointer(layout: Layout, expanded: bool, (x, y): (f64, f64)) -> bool {
+    let over_pet = ((x - layout.pet_x - PET_W / 2.) / (PET_W * 0.47)).powi(2)
+        + ((y - layout.pet_y - PET_H / 2.) / (PET_H * 0.52)).powi(2)
+        <= 1.;
+    let over_panel = expanded
+        && x >= layout.bubble_x - GAP
+        && x <= layout.bubble_x + layout.bubble_width + GAP
+        && y >= layout.bubble_y
+        && y <= layout.bubble_y + layout.bubble_height;
+    over_pet || over_panel
 }
 
 #[cfg(windows)]
@@ -382,43 +502,35 @@ fn tick(app: &tauri::AppHandle) {
             scene.emit(&pet);
         }
     }
-    let (Ok(origin), Ok(scale), Ok(cursor)) = (
+    let (Ok(mut origin), Ok(scale), Ok(cursor)) = (
         pet.outer_position(),
         pet.scale_factor(),
         pet.cursor_position(),
     ) else {
         return;
     };
-    let x = (cursor.x - origin.x as f64) / scale;
-    let y = (cursor.y - origin.y as f64) / scale;
-    let layout = scene.layout;
-    let over_pet = ((x - layout.pet_x - PET_W / 2.) / (PET_W * 0.47)).powi(2)
-        + ((y - layout.pet_y - PET_H / 2.) / (PET_H * 0.52)).powi(2)
-        <= 1.;
-    let ignore = if scene.expanded {
-        // Keep the transparent corners around the two surfaces usable by the window underneath.
-        let over_bubble = x >= layout.bubble_x - GAP
-            && x <= layout.bubble_x + layout.bubble_width + GAP
-            && y >= layout.bubble_y
-            && y <= layout.bubble_y + layout.bubble_height;
-        let inside = x >= 0.
-            && y >= 0.
-            && x < (layout.pet_x + PET_W).max(layout.bubble_x + layout.bubble_width + 6.)
-            && y < (layout.pet_y + PET_H).max(layout.bubble_y + layout.bubble_height + 6.);
-        inside && !over_pet && !over_bubble
-    } else {
-        // Smalltalk is passive. Its entire surface lets clicks through; the
-        // character remains the only interactive surface while collapsed.
-        pet.inner_size()
-            .map(|size| {
-                collapsed_click_through(
-                    over_pet,
-                    (x, y),
-                    (size.width as f64 / scale, size.height as f64 / scale),
-                )
-            })
-            .unwrap_or(false)
-    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    // Refit only after an actual move or DPI change so the panel can still fit
+    // on either side of the character when dragging it between screen edges.
+    if scene
+        .canvas
+        .is_some_and(|canvas| canvas.origin != origin || canvas.scale != scale)
+    {
+        if unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } < 0 {
+            return;
+        }
+        let bubble = scene.bubble_size();
+        if position(&pet, &mut scene, bubble).is_ok() {
+            scene.emit(&pet);
+        }
+        origin = pet.outer_position().unwrap_or(origin);
+    }
+    let point = (
+        (cursor.x - origin.x as f64) / scale,
+        (cursor.y - origin.y as f64) / scale,
+    );
+    // Idle smalltalk and the transparent canvas are both passive.
+    let ignore = !accepts_pointer(scene.layout, scene.expanded, point);
     if scene.ignore_cursor != ignore {
         if pet.set_ignore_cursor_events(ignore).is_ok() {
             scene.ignore_cursor = ignore;
@@ -429,7 +541,7 @@ fn tick(app: &tauri::AppHandle) {
             });
         }
     }
-    if scene.expanded || scene.speech || scene.busy || scene.reduced_motion || over_pet {
+    if scene.expanded || scene.speech || scene.busy || scene.reduced_motion || !ignore {
         return;
     }
     if now < scene.next_idle {
@@ -451,7 +563,17 @@ pub(crate) fn start(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
             let handle = app.clone();
-            let _ = app.run_on_main_thread(move || tick(&handle));
+            let (done, finished) = tokio::sync::oneshot::channel();
+            if app
+                .run_on_main_thread(move || {
+                    tick(&handle);
+                    let _ = done.send(());
+                })
+                .is_err()
+            {
+                break;
+            }
+            let _ = finished.await;
             tokio::time::sleep(Duration::from_millis(75)).await;
         }
     });
@@ -498,13 +620,43 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
-    fn passive_speech_passes_clicks_but_does_not_leave_the_character_ignored() {
-        let size = (320., 150.);
-        assert!(collapsed_click_through(false, (50., 25.), size));
-        assert!(!collapsed_click_through(true, (257., 80.), size));
-        // Outside the window, restore normal hit testing before the next entry.
-        assert!(!collapsed_click_through(false, (-10., 25.), size));
-        assert!(!collapsed_click_through(false, (400., 25.), size));
+    fn fixed_canvas_preserves_the_pet_anchor_and_fits_both_bubbles() {
+        let area = Area {
+            left: -1920.,
+            top: 0.,
+            width: 1920.,
+            height: 1080.,
+        };
+        for (anchor, left) in [((-1920., 0.), false), ((-140., 920.), true)] {
+            let canvas = fit_canvas(anchor, area, 1.25);
+            let origin = (
+                canvas.origin.x as f64 / canvas.scale,
+                canvas.origin.y as f64 / canvas.scale,
+            );
+            let hidden = canvas.layout(None, false);
+            assert_eq!((origin.0 + hidden.pet_x, origin.1 + hidden.pet_y), anchor);
+            let speech = canvas.layout(Some(SMALLTALK), true);
+            let panel = canvas.layout(Some(PANEL_MAX), false);
+            for layout in [speech, panel] {
+                assert_eq!((layout.pet_x, layout.pet_y), (hidden.pet_x, hidden.pet_y));
+                assert_eq!(layout.bubble_left, left);
+                assert!(layout.bubble_x >= 0. && layout.bubble_x + layout.bubble_width <= CANVAS.0);
+                assert!(
+                    layout.bubble_y >= 0. && layout.bubble_y + layout.bubble_height <= CANVAS.1
+                );
+            }
+            let pet = (hidden.pet_x + PET_W / 2., hidden.pet_y + PET_H / 2.);
+            let panel_point = (panel.bubble_x + 12., panel.bubble_y + 12.);
+            assert!(accepts_pointer(hidden, false, pet));
+            assert!(accepts_pointer(panel, true, panel_point));
+            assert!(!accepts_pointer(
+                speech,
+                false,
+                (speech.bubble_x + 12., speech.bubble_y + 12.)
+            ));
+            assert!(!accepts_pointer(hidden, false, panel_point));
+        }
     }
 }
