@@ -934,6 +934,7 @@ export function DesktopApp() {
             projectRepository={runtime.projectRepository}
             dashboardRepository={runtime.dashboardRepository}
             healthRepository={runtime.healthRepository}
+            financeRepository={runtime.financeRepository}
             displayName={displayName}
             quickLinks={quickLinks}
             dataRevision={revision}

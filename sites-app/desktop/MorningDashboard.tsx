@@ -36,6 +36,7 @@ export function MorningOverview({
   onSavePreferences,
   onSaveEvent,
   onDeleteEvent,
+  onWeatherCacheChange,
   onNotice,
 }: SharedProps & {
   events: CalendarEvent[];
@@ -43,6 +44,7 @@ export function MorningOverview({
   onSavePreferences: (preferences: DashboardPreferences) => Promise<void>;
   onSaveEvent: (event: CalendarEvent) => Promise<CalendarEvent>;
   onDeleteEvent: (id: string) => Promise<void>;
+  onWeatherCacheChange?: () => void;
 }) {
   const [weather, setWeather] = useState<WeatherSnapshot | null>(null);
   const [weatherCache, setWeatherCache] = useState<DashboardCache<WeatherSnapshot> | null>(null);
@@ -81,10 +83,12 @@ export function MorningOverview({
         const touched = { ...cached, fetchedAt: result.fetchedAt, expiresAt: expiresAt(result.fetchedAt, result.maxAgeSeconds) };
         setWeather(cached.value);
         setWeatherCache(touched);
+        onWeatherCacheChange?.();
       } else if (result.value) {
         const saved = await repository.saveCache(weatherKey, result.value, result.etag, result.fetchedAt, result.maxAgeSeconds);
         setWeather(result.value);
         setWeatherCache(saved);
+        onWeatherCacheChange?.();
       }
       if (manual) onNotice("天气已经更新。 ");
     } catch (error) {
@@ -94,7 +98,7 @@ export function MorningOverview({
       weatherRequestActive.current = false;
       setWeatherBusy(false);
     }
-  }, [location, onNotice, repository, weatherKey]);
+  }, [location, onNotice, onWeatherCacheChange, repository, weatherKey]);
 
   useEffect(() => {
     let active = true;

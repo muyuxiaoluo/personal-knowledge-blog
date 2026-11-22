@@ -362,7 +362,6 @@ pub(super) fn show(
         if change {
             let _ = reflow(&pet, &mut scene, expanded.then_some(HOME));
         }
-        scene.emit(&pet);
         if visible {
             #[cfg(windows)]
             crate::developer_mode::record(if expanded {
@@ -379,6 +378,11 @@ pub(super) fn show(
             crate::developer_mode::record("pet_hidden");
             let _ = pet.hide();
         }
+        if let Ok(actual) = pet.is_visible() {
+            scene.visible = actual;
+            let _ = handle.emit_to("main", "companion-visibility", actual);
+        }
+        scene.emit(&pet);
         if dictate {
             let _ = pet.emit("asaba-voice-shortcut", ());
         }

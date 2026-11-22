@@ -766,6 +766,26 @@ pub(crate) async fn companion_window(
     }
     show_window(&app, expanded, visible, false)
 }
+#[tauri::command]
+pub(crate) async fn companion_window_visible(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<bool, String> {
+    check_window(&window)?;
+    let handle = app.clone();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let visible = handle
+            .get_webview_window("companion")
+            .map_or(Ok(false), |pet| {
+                pet.is_visible().map_err(|error| error.to_string())
+            });
+        let _ = send.send(visible);
+    })
+    .map_err(|error| error.to_string())?;
+    receive.await.map_err(|_| "无法读取桌宠显示状态。")?
+}
+
 pub(crate) fn register_voice_shortcut(app: &tauri::AppHandle) {
     use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
     let _ = app

@@ -242,7 +242,13 @@ pub(super) async fn agent_repository(
                 .ok_or_else(|| "请在本轮说明仓库目录，或使用已绑定仓库的项目。".into())
         })?
     };
-    let root = git_root(&requested).await?;
+    repository_head(&requested).await
+}
+
+async fn repository_head(requested: &str) -> Result<(String, String), String> {
+    let root = git_root(requested)
+        .await
+        .map_err(|_| "Codex 派单需要有效的本机 Git 仓库。")?;
     let base = git(&root, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
     Ok((root.to_string_lossy().into_owned(), base))
 }
@@ -309,6 +315,14 @@ pub(crate) fn asaba_attention_jobs(
                 })
             })
             .collect())
+    })
+}
+
+pub(crate) fn bound_repositories(
+    app: &tauri::AppHandle,
+) -> Result<HashMap<String, String>, String> {
+    with_state(app, |inner, _| {
+        Ok(inner.store.as_ref().unwrap().repositories.clone())
     })
 }
 
@@ -431,6 +445,32 @@ pub(crate) async fn asaba_polish_delegation(
     ).await.ok_or_else(|| "本机模型暂不可用。可以继续编辑现有说明。".into())
 }
 
+async fn resolve_bound_folder(directory: &str) -> Result<String, String> {
+    let path = Path::new(directory);
+    if !path.is_absolute() {
+        return Err("请选择本机磁盘上的绝对目录。".into());
+    }
+    let canonical = tokio::fs::canonicalize(path)
+        .await
+        .map_err(|_| "所选路径不存在或无法访问。")?;
+    if !canonical.is_dir() {
+        return Err("请选择一个有效的本地文件夹。".into());
+    }
+    let display = canonical.to_str().ok_or("无法读取文件夹路径。")?;
+    #[cfg(windows)]
+    let display = {
+        use std::path::{Component, Prefix};
+        match canonical.components().next() {
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_)) => {
+                display.strip_prefix(r"\\?\").unwrap_or(display)
+            }
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)) => display,
+            _ => return Err("请选择本机磁盘上的目录。".into()),
+        }
+    };
+    Ok(display.to_owned())
+}
+
 #[tauri::command]
 pub(crate) async fn asaba_bind_repository(
     app: tauri::AppHandle,
@@ -445,7 +485,7 @@ pub(crate) async fn asaba_bind_repository(
     let root = if repository.trim().is_empty() {
         None
     } else {
-        Some(git_root(&repository).await?.to_string_lossy().into_owned())
+        Some(resolve_bound_folder(&repository).await?)
     };
     with_state(&app, |inner, path| {
         let mut next = inner.store.as_ref().unwrap().clone();
@@ -914,6 +954,62 @@ pub(crate) fn asaba_job_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_binding_preserves_the_selection_and_codex_requires_a_git_head() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let folder = root.join("论文资料");
+        std::fs::create_dir_all(&folder).unwrap();
+        runtime.block_on(async {
+            let bound = resolve_bound_folder(folder.to_str().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                Path::new(&bound).canonicalize().unwrap(),
+                folder.canonicalize().unwrap()
+            );
+            assert!(repository_head(&bound)
+                .await
+                .unwrap_err()
+                .contains("Git 仓库"));
+            assert!(resolve_bound_folder("relative").await.is_err());
+            git(&root, &["init"]).await.unwrap();
+            let bound = resolve_bound_folder(folder.to_str().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                Path::new(&bound).canonicalize().unwrap(),
+                folder.canonicalize().unwrap()
+            );
+            assert!(repository_head(&bound).await.is_err());
+            git(
+                &root,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "Initial",
+                ],
+            )
+            .await
+            .unwrap();
+            let (dispatch_root, head) = repository_head(&bound).await.unwrap();
+            assert_eq!(
+                Path::new(&dispatch_root).canonicalize().unwrap(),
+                root.canonicalize().unwrap()
+            );
+            assert_eq!(head, git(&root, &["rev-parse", "HEAD"]).await.unwrap());
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn retired_worker_jobs_keep_their_saved_report_and_input() {

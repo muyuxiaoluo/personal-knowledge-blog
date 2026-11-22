@@ -7,6 +7,54 @@ import { SqliteProjectRepository } from "../app/data/sqlite-project-repository";
 import { UniversalSyncRepository } from "../app/data/universal-sync-repository";
 import { asabaAgentApi, persistAsabaAction } from "../desktop/asabaAgentApi";
 
+import { buildNoteDraft, noteDraftFields } from "../desktop/v2/asabaNoteDraft";
+import { projectProgressPrompt, upcomingProjectActions } from "../desktop/v2/asabaProjectList";
+import type { Article } from "../app/types";
+import type { ProjectSummary } from "../app/project-types";
+
+test("note drafts write through the repository and preserve existing identity, source, and linkage", async () => {
+  const { repositories: { articles } } = await fixture();
+  const projects = [{ id: "paper", title: "论文" }];
+  const created = await articles.save(buildNoteDraft(null, {
+    title: " 论文梳理 ", body: "第一章\n\n实验设计", tags: "论文, 实验，论文、分析", projectId: "paper",
+  }, projects));
+  assert.equal(created.title, "论文梳理");
+  assert.equal(created.project, "论文");
+  assert.deepEqual(created.tags, ["论文", "实验", "分析"]);
+  assert.equal(created.summary, "第一章 实验设计");
+  const original: Article = { ...created, collection: "sources", source: ["原始链接"], tags: ["带，逗号"] };
+  const edited = buildNoteDraft(original, { ...noteDraftFields(original, projects), title: "论文进展" }, projects);
+  assert.equal(edited.id, created.id);
+  assert.equal(edited.collection, "sources");
+  assert.deepEqual(edited.source, ["原始链接"]);
+  assert.deepEqual(edited.tags, ["带，逗号"]);
+  assert.equal(edited.storage?.version, created.storage.version);
+  const saved = await articles.save(edited);
+  assert.equal(saved.title, "论文进展");
+  assert.equal(saved.projectId, "paper");
+  assert.equal(saved.storage.version, created.storage.version + 1);
+  await articles.remove(saved.id);
+  assert.equal(await articles.get(saved.id), null);
+});
+
+test("project queue sorts due actions first and analysis identifies the exact project", () => {
+  const project = (id: string, status: ProjectSummary["status"], dueDate: string, taskStatus = "next") => ({
+    id, status, title: "重名项目", nextTask: { id: id + "-task", title: "复盘", status: taskStatus, dueDate },
+  }) as ProjectSummary;
+  const queue = upcomingProjectActions([
+    project("later", "active", "2026-11-25"),
+    project("paused", "paused", "2026-11-20"),
+    project("waiting", "active", "2026-11-19", "waiting"),
+    project("today", "active", "2026-11-22"),
+    project("unscheduled", "active", ""),
+  ], "2026-11-22");
+  assert.deepEqual(queue.map(({ project, dueToday }) => [project.id, dueToday]), [
+    ["today", true], ["later", false], ["unscheduled", false],
+  ]);
+  assert.match(projectProgressPrompt(queue[0].project, true), /项目 ID：today/);
+  assert.match(projectProgressPrompt(queue[0].project, true), /只读巡检/);
+});
+
 async function fixture() {
   const sqlite = new DatabaseSync(":memory:");
   const database: SqliteDatabase = {

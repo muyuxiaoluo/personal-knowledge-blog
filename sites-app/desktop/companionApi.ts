@@ -39,6 +39,7 @@ export const companionApi = {
   pauseAll: () => invoke<CompanionStatus>("companion_pause_all"),
   ask: (question: string, model: string, scope: CompanionAskScope) => invoke<CompanionStatus>("companion_ask", { question, model, scope }),
   action: (action: CompanionAction) => invoke<void>("companion_action", { action }),
+  windowVisible: () => invoke<boolean>("companion_window_visible"),
   window: (expanded: boolean, visible = true) => invoke<void>("companion_window", { expanded, visible }),
   dictation: (operation: "listen" | "stop", requestId?: string) => invoke<string>("asaba_dictation", { operation, requestId }),
   synthesize: (text: string) => invoke<ArrayBuffer>("asaba_synthesize", { text }),

@@ -6,10 +6,10 @@ use sqlx::{pool::PoolConnection, Row, Sqlite, SqliteConnection};
 #[cfg(test)]
 use sqlx::{sqlite::SqliteConnectOptions, Connection};
 use std::{
-    collections::{BTreeMap, HashSet},
-    fs::File,
+    collections::{BTreeMap, HashMap, HashSet},
+    fs::{self, File, Metadata},
     io::{Read, Seek, SeekFrom},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use tauri::Manager;
 use uuid::Uuid;
@@ -492,6 +492,12 @@ struct SearchInput {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FolderInput {
+    project_id: String,
+    sub_path: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AttachmentInput {
     attachment_id: String,
 }
@@ -520,7 +526,8 @@ pub(super) fn tool_definitions() -> Vec<Value> {
     let string = json!({"type":"string"});
     vec![
         function("read_user_profile", "只读个人档案。", json!({}), &[]),
-        function("query_projects", "查活跃项目、阶段、下一步行动、等待和近期日志。可按项目 ID 或关键词缩小范围。", json!({"projectId":string,"query":string}), &[]),
+        function("query_projects", "查询项目、阶段、下一步行动、近期日志、关联笔记数和绑定目录。可按项目 ID 或关键词缩小范围。", json!({"projectId":string,"query":string}), &[]),
+        function("inspect_project_folder", "只读浏览项目已绑定的目录，或读取目录内 UTF-8 文本、DOCX 的简短正文。subPath 是可选的相对路径。", json!({"projectId":string,"subPath":string}), &["projectId"]),
         function("search_notes", "按关键词检索本地笔记与文章。", json!({"query":string}), &["query"]),
         function("read_ambient_sensors", "只读天气、近七天健康、今日专注及 AI 资讯缓存。", json!({}), &[]),
         function("web_search", "搜索公开网页。使用公开关键词，避免向搜索服务提交私人档案、笔记或文件内容。", json!({"query":string}), &["query"]),
@@ -542,6 +549,7 @@ pub(super) fn activity(name: &str) -> &'static str {
     match name {
         "read_user_profile" => "读取个人档案",
         "query_projects" => "查询项目",
+        "inspect_project_folder" => "只读查看项目文件夹",
         "search_notes" => "检索本地笔记",
         "read_ambient_sensors" => "读取本地传感器",
         "web_search" => "检索公开资料",
@@ -583,8 +591,18 @@ impl Tools<'_> {
                 json!({"markdown":asaba_profile::profile(self.app).await?})
             }
             "query_projects" => {
+                let bindings = companion_worker::bound_repositories(self.app)?;
                 let mut db = acquire(self.app).await?;
-                query_projects(&mut db, decode(value)?).await?
+                query_projects(&mut db, decode(value)?, &bindings).await?
+            }
+            "inspect_project_folder" => {
+                let args: FolderInput = decode(value)?;
+                let bindings = companion_worker::bound_repositories(self.app)?;
+                tauri::async_runtime::spawn_blocking(move || {
+                    inspect_project_folder(&bindings, args)
+                })
+                .await
+                .map_err(|_| "无法读取项目文件夹。")??
             }
             "search_notes" => {
                 let args: SearchInput = decode(value)?;
@@ -775,7 +793,19 @@ async fn project_rows(
     Ok(rows.into_iter().map(parse_json).collect())
 }
 
-async fn query_projects(db: &mut SqliteConnection, args: ProjectsInput) -> Result<Value, String> {
+async fn articles_have_column(db: &mut SqliteConnection, name: &str) -> Result<bool, String> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pragma_table_info('articles') WHERE name=?)")
+        .bind(name)
+        .fetch_one(db)
+        .await
+        .map_err(db_error)
+}
+
+async fn query_projects(
+    db: &mut SqliteConnection,
+    args: ProjectsInput,
+    bindings: &HashMap<String, String>,
+) -> Result<Value, String> {
     let id = args
         .project_id
         .map(|value| checked(value, 300))
@@ -787,18 +817,25 @@ async fn query_projects(db: &mut SqliteConnection, args: ProjectsInput) -> Resul
         .map(|value| like(&value));
     let rows = sqlx::query(
         "SELECT id,title,outcome,status,planning_mode,updated_at FROM projects
-        WHERE status='active' AND is_draft=0 AND (? IS NULL OR id=?)
-          AND (? IS NULL OR title LIKE ? ESCAPE '\\' OR outcome LIKE ? ESCAPE '\\')
+        WHERE is_draft=0 AND (?1 IS NULL OR id=?1) AND (status='active' OR ?1 IS NOT NULL OR ?2 IS NOT NULL)
+          AND (?2 IS NULL OR title LIKE ?2 ESCAPE '\\' OR outcome LIKE ?2 ESCAPE '\\')
         ORDER BY updated_at DESC,id LIMIT 8",
     )
     .bind(&id)
-    .bind(&id)
-    .bind(&query)
-    .bind(&query)
     .bind(&query)
     .fetch_all(&mut *db)
     .await
     .map_err(db_error)?;
+    let has_project = articles_have_column(&mut *db, "project_id").await?;
+    let has_legacy_project = articles_have_column(&mut *db, "project").await?;
+    let link_predicate = match (has_project, has_legacy_project) {
+        (true, true) => "project_id=?1 OR (coalesce(project_id,'')='' AND project=?2)",
+        (true, false) => "project_id=?1 AND ?2 IS NOT NULL",
+        (false, true) => "?1 IS NOT NULL AND project=?2",
+        (false, false) => "0",
+    };
+    let note_count_sql =
+        format!("SELECT count(*) FROM articles WHERE deleted_at IS NULL AND ({link_predicate})");
     let mut result = Vec::new();
     for row in rows {
         let id: String = row.get("id");
@@ -813,11 +850,22 @@ async fn query_projects(db: &mut SqliteConnection, args: ProjectsInput) -> Resul
         let tasks = project_rows(&mut *db, "SELECT json_object('id',id,'title',substr(title,1,160),'milestoneId',milestone_id,
             'status',status,'dueDate',due_date,'currentFocus',substr(current_focus,1,160),
             'waitingFor',substr(waiting_for,1,160),'resumeAction',substr(resume_action,1,160))
-             FROM project_tasks WHERE project_id=? AND deleted_at IS NULL AND status IN ('next','waiting')
-             ORDER BY CASE status WHEN 'next' THEN 0 ELSE 1 END,sort_order,id LIMIT 8", &id).await?;
+             FROM project_tasks WHERE project_id=? AND deleted_at IS NULL AND status IN ('next','waiting','later')
+             ORDER BY CASE status WHEN 'next' THEN 0 WHEN 'waiting' THEN 1 ELSE 2 END,sort_order,id LIMIT 8", &id).await?;
         let logs = project_rows(&mut *db, "SELECT json_object('taskId',task_id,'kind',kind,'body',substr(body,1,240),'createdAt',created_at)
              FROM project_logs WHERE project_id=? ORDER BY created_at DESC,id DESC LIMIT 4", &id).await?;
-        result.push(json!({"id":id,"title":clip(&row.get::<String,_>("title"),160),"outcome":clip(&row.get::<String,_>("outcome"),500),
+        let title: String = row.get("title");
+        let note_count = if has_project || has_legacy_project {
+            sqlx::query_scalar::<_, i64>(&note_count_sql)
+                .bind(&id)
+                .bind(&title)
+                .fetch_one(&mut *db)
+                .await
+                .map_err(db_error)?
+        } else {
+            0
+        };
+        result.push(json!({"boundFolder":bindings.get(&id),"linkedNoteCount":note_count,"id":id,"title":clip(&title,160),"outcome":clip(&row.get::<String,_>("outcome"),500),
             "status":row.get::<String,_>("status"),"planningMode":row.get::<String,_>("planning_mode"),
             "updatedAt":row.get::<String,_>("updated_at"),"milestones":milestones,"actions":tasks,"logs":logs}));
     }
@@ -825,12 +873,7 @@ async fn query_projects(db: &mut SqliteConnection, args: ProjectsInput) -> Resul
 }
 
 async fn search_notes(db: &mut SqliteConnection, query: &str) -> Result<Value, String> {
-    let has_project: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('articles') WHERE name='project_id')",
-    )
-    .fetch_one(&mut *db)
-    .await
-    .map_err(db_error)?;
+    let has_project = articles_have_column(&mut *db, "project_id").await?;
     let project = if has_project { "a.project_id" } else { "NULL" };
     let output = |fts: bool| {
         format!(
@@ -992,6 +1035,206 @@ async fn ambient(db: &mut SqliteConnection, now: chrono::DateTime<Local>) -> Res
     Ok(json!({"date":day,"weather":weather,"health":health,"focusSeconds":focus,"aiBrief":brief}))
 }
 
+const FOLDER_ENTRIES: usize = 60;
+const FOLDER_SCAN_LIMIT: usize = 400;
+const FOLDER_FILE_CHARS: usize = 6_000;
+
+fn excluded_folder_entry(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    name.starts_with('.')
+        || matches!(
+            lower.as_str(),
+            "node_modules"
+                | "target"
+                | "dist"
+                | "desktop-dist"
+                | "build"
+                | "__pycache__"
+                | "id_rsa"
+                | "id_ed25519"
+        )
+        || [".pem", ".key", ".pfx", ".p12"]
+            .iter()
+            .any(|suffix| lower.ends_with(suffix))
+}
+
+#[cfg(windows)]
+fn is_cloud_reparse_tag(tag: u32) -> bool {
+    use windows_sys::Win32::System::SystemServices::{
+        IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_MASK, IO_REPARSE_TAG_ONEDRIVE,
+    };
+    tag == IO_REPARSE_TAG_ONEDRIVE || tag & !IO_REPARSE_TAG_CLOUD_MASK == IO_REPARSE_TAG_CLOUD
+}
+
+#[cfg(windows)]
+fn is_unsafe_folder_entry(path: &Path, metadata: &Metadata) -> bool {
+    use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{
+            FindClose, FindFirstFileW, FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FIND_DATAW,
+        },
+    };
+
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return false;
+    }
+    // Inspect the entry itself. Only known cloud placeholders are safe to follow.
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut data = WIN32_FIND_DATAW::default();
+    // The path is NUL-terminated and the output points to a writable Win32 structure.
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+    if handle == INVALID_HANDLE_VALUE {
+        return true;
+    }
+    // FindFirstFileW returned a live search handle.
+    unsafe { FindClose(handle) };
+    data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        || !is_cloud_reparse_tag(data.dwReserved0)
+}
+
+#[cfg(not(windows))]
+fn is_unsafe_folder_entry(_path: &Path, metadata: &Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+
+fn folder_target(root: &Path, sub_path: &str) -> Result<(PathBuf, Metadata), String> {
+    const OUTSIDE: &str = "仅能访问项目绑定目录内的普通文件和文件夹。";
+    let relative = sub_path.replace('\\', "/");
+    if relative.starts_with('/') || relative.contains(':') || relative.chars().any(char::is_control)
+    {
+        return Err(OUTSIDE.into());
+    }
+    let mut target = root.to_owned();
+    let mut metadata = fs::metadata(root).map_err(|_| "无法读取项目绑定目录。")?;
+    for segment in relative
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "."))
+    {
+        if excluded_folder_entry(segment) || segment.ends_with(['.', ' ']) {
+            return Err(OUTSIDE.into());
+        }
+        target.push(segment);
+        metadata = fs::symlink_metadata(&target).map_err(|_| "无法定位目录内的目标。")?;
+        if is_unsafe_folder_entry(&target, &metadata) {
+            return Err(OUTSIDE.into());
+        }
+    }
+    let target = target
+        .canonicalize()
+        .map_err(|_| "无法定位目录内的目标。")?;
+    let canonical_relative = target.strip_prefix(root).map_err(|_| OUTSIDE)?;
+    if canonical_relative
+        .components()
+        .any(|part| excluded_folder_entry(&part.as_os_str().to_string_lossy()))
+    {
+        return Err(OUTSIDE.into());
+    }
+    Ok((target, metadata))
+}
+
+fn folder_document(path: &Path, character_limit: usize) -> Result<Value, String> {
+    let docx = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("docx"));
+    let file = File::open(path).map_err(|_| "无法打开项目文件。")?;
+    let metadata = file.metadata().map_err(|_| "无法读取项目文件。")?;
+    if !metadata.is_file() || metadata.len() > MAX_ATTACHMENT_BYTES {
+        return Err("仅支持不超过 1 MiB 的普通文本或 DOCX 文件。".into());
+    }
+    let content = document_text(file, docx)?;
+    Ok(
+        json!({"text":clip(&content,character_limit),"truncated":content.chars().count()>character_limit}),
+    )
+}
+
+fn bound_folder_root(directory: &str) -> Result<PathBuf, String> {
+    const UNAVAILABLE: &str = "项目绑定目录已不可访问，请重新绑定。";
+    let binding = Path::new(directory);
+    let original = fs::symlink_metadata(binding).map_err(|_| UNAVAILABLE)?;
+    if !binding.is_absolute() || !original.is_dir() || is_unsafe_folder_entry(binding, &original) {
+        return Err(UNAVAILABLE.into());
+    }
+    let root = binding.canonicalize().map_err(|_| UNAVAILABLE)?;
+    #[cfg(windows)]
+    let unchanged = {
+        let actual = root.to_string_lossy();
+        let expected = directory.replace('\\', "/");
+        let actual = actual
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&actual)
+            .replace('\\', "/");
+        expected
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(actual.trim_end_matches('/'))
+    };
+    #[cfg(not(windows))]
+    let unchanged = binding == root;
+    if !unchanged {
+        return Err(UNAVAILABLE.into());
+    }
+    Ok(root)
+}
+
+fn inspect_project_folder(
+    bindings: &HashMap<String, String>,
+    args: FolderInput,
+) -> Result<Value, String> {
+    let id = checked(args.project_id, 300)?;
+    let directory = bindings
+        .get(&id)
+        .ok_or("此项目尚未绑定文件夹。请在「项目与行动」中绑定本地文件夹。")?;
+    let root = bound_folder_root(directory)?;
+    let sub_path = args.sub_path.unwrap_or_default();
+    if sub_path.chars().count() > 800 {
+        return Err("目录内相对路径过长。".into());
+    }
+    let (target, metadata) = folder_target(&root, &sub_path)?;
+    if metadata.is_file() {
+        let mut document = folder_document(&target, FOLDER_FILE_CHARS)?;
+        document["kind"] = json!("file");
+        document["path"] = json!(sub_path);
+        return Ok(document);
+    }
+    if !metadata.is_dir() {
+        return Err("仅支持普通文件和文件夹。".into());
+    }
+    let mut listing = fs::read_dir(&target).map_err(|_| "无法列出项目文件夹。")?;
+    let mut entries = Vec::new();
+    for entry in listing.by_ref().take(FOLDER_SCAN_LIMIT).flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if excluded_folder_entry(&name) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(metadata) = fs::symlink_metadata(&path) {
+            if !is_unsafe_folder_entry(&path, &metadata)
+                && (metadata.is_dir() || metadata.is_file())
+            {
+                entries.push((name, metadata.is_dir()));
+            }
+        }
+    }
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let truncated = entries.len() > FOLDER_ENTRIES || listing.next().is_some();
+    let entries: Vec<_> = entries.into_iter().take(FOLDER_ENTRIES)
+        .map(|(name, directory)| json!({"name":name,"kind":if directory {"directory"} else {"file"}}))
+        .collect();
+    let mut result =
+        json!({"kind":"directory","path":sub_path,"entries":entries,"truncated":truncated});
+    if target == root {
+        if let Ok((readme, metadata)) = folder_target(&root, "README.md") {
+            if metadata.is_file() {
+                if let Ok(preview) = folder_document(&readme, 1_500) {
+                    result["readme"] = preview;
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
 const MAX_ATTACHMENT_BYTES: u64 = 1024 * 1024;
 
 #[derive(Default)]
@@ -1037,12 +1280,20 @@ impl Attachments {
         Ok(Self(files))
     }
 
-    pub(super) fn descriptions(&self) -> Vec<Value> {
+    pub(super) fn prompt_list(&self) -> String {
         self.0
             .iter()
             .enumerate()
-            .map(|(index, file)| json!({"id":format!("attachment-{}",index+1),"name":file.name}))
-            .collect()
+            .map(|(index, file)| {
+                let name: String = file
+                    .name
+                    .chars()
+                    .filter(|char| !char.is_control())
+                    .collect();
+                format!("- {}（attachment-{}）", clip(&name, 160), index + 1)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     async fn read(&self, id: &str) -> Result<Value, String> {
@@ -1058,16 +1309,7 @@ impl Attachments {
         let content = tauri::async_runtime::spawn_blocking(move || {
             file.seek(SeekFrom::Start(0))
                 .map_err(|_| "无法读取附件。")?;
-            let bytes = attachment_bytes(file)?;
-            if docx {
-                return docx_text(bytes);
-            }
-            let value =
-                String::from_utf8(bytes).map_err(|_| "附件需要 UTF-8 文本或 DOCX 正文。")?;
-            if value.contains('\0') {
-                return Err("附件需要 UTF-8 文本或 DOCX 正文。".into());
-            }
-            Ok(value)
+            document_text(file, docx)
         })
         .await
         .map_err(|_| "附件读取任务失败。")??;
@@ -1075,6 +1317,18 @@ impl Attachments {
             json!({"name":attachment.name,"text":clip(&content,12_000),"truncated":content.chars().count()>12_000}),
         )
     }
+}
+
+fn document_text(reader: impl Read, docx: bool) -> Result<String, String> {
+    let bytes = attachment_bytes(reader)?;
+    if docx {
+        return docx_text(bytes);
+    }
+    let value = String::from_utf8(bytes).map_err(|_| "仅支持 UTF-8 文本或 DOCX 正文。")?;
+    if value.contains('\0') {
+        return Err("仅支持 UTF-8 文本或 DOCX 正文。".into());
+    }
+    Ok(value)
 }
 
 fn attachment_bytes(reader: impl Read) -> Result<Vec<u8>, String> {
@@ -1156,11 +1410,15 @@ mod tests {
             .iter()
             .map(|tool| tool["function"]["name"].as_str().unwrap())
             .collect::<HashSet<_>>();
-        assert_eq!(tools.len(), 10);
+        assert!(names.contains("inspect_project_folder"));
         assert_eq!(names.len(), tools.len());
         assert!(decode::<Empty>(json!({})).is_ok());
         assert!(decode::<Empty>(json!({"unexpected":1})).is_err());
         assert!(decode::<ProjectsInput>(json!({"projectId":1})).is_err());
+        assert!(decode::<FolderInput>(json!({"projectId":"p","subPath":"chapters"})).is_ok());
+        assert!(decode::<FolderInput>(json!({"subPath":"chapters"})).is_err());
+        assert!(decode::<FolderInput>(json!({"projectId":"p","path":"D:/elsewhere"})).is_err());
+        assert_eq!(activity("inspect_project_folder"), "只读查看项目文件夹");
         assert!(decode::<SearchInput>(json!({})).is_err());
         assert!(checked("a".repeat(129), 128).is_err());
         assert!(decode::<AttachmentInput>(json!({"path":"somewhere"})).is_err());
@@ -1253,6 +1511,105 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn only_known_windows_cloud_tags_are_allowed_through_the_reparse_check() {
+        use windows_sys::Win32::System::SystemServices::{
+            IO_REPARSE_TAG_APPEXECLINK, IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_F,
+            IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_ONEDRIVE, IO_REPARSE_TAG_SYMLINK,
+        };
+
+        for tag in [
+            IO_REPARSE_TAG_CLOUD,
+            IO_REPARSE_TAG_CLOUD_F,
+            IO_REPARSE_TAG_ONEDRIVE,
+        ] {
+            assert!(is_cloud_reparse_tag(tag));
+        }
+        for tag in [
+            0,
+            IO_REPARSE_TAG_SYMLINK,
+            IO_REPARSE_TAG_MOUNT_POINT,
+            IO_REPARSE_TAG_APPEXECLINK,
+        ] {
+            assert!(!is_cloud_reparse_tag(tag));
+        }
+    }
+
+    #[test]
+    fn project_folder_is_read_only_scoped_and_bounded() {
+        let fixture = std::env::temp_dir().join(format!("asaba-folder-{}", Uuid::new_v4()));
+        let root = fixture.join("资料");
+        fs::create_dir_all(root.join("chapters")).unwrap();
+        fs::create_dir_all(root.join("node_modules")).unwrap();
+        fs::write(root.join("README.md"), "论文资料").unwrap();
+        fs::write(
+            root.join("chapters").join("正文.txt"),
+            "章".repeat(FOLDER_FILE_CHARS + 1),
+        )
+        .unwrap();
+        fs::write(fixture.join("outside.txt"), "私密").unwrap();
+        fs::write(root.join(".env"), "secret").unwrap();
+        for index in 0..FOLDER_ENTRIES {
+            fs::write(root.join(format!("资料-{index}.txt")), "").unwrap();
+        }
+        let bindings = HashMap::from([(
+            "p".to_owned(),
+            root.canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_owned(),
+        )]);
+        let inspect = |project: &str, path: &str| {
+            inspect_project_folder(
+                &bindings,
+                FolderInput {
+                    project_id: project.into(),
+                    sub_path: Some(path.into()),
+                },
+            )
+        };
+        let listing = inspect("p", "").unwrap();
+        assert_eq!(listing["kind"], "directory");
+        assert_eq!(listing["readme"]["text"], "论文资料");
+        assert_eq!(listing["entries"].as_array().unwrap().len(), FOLDER_ENTRIES);
+        assert_eq!(listing["truncated"], true);
+        assert_eq!(listing["entries"][0]["name"], "chapters");
+        assert!(!listing.to_string().contains("node_modules"));
+        let file = inspect("p", r"chapters\正文.txt").unwrap();
+        assert_eq!(file["kind"], "file");
+        assert_eq!(file["truncated"], true);
+        assert!(!file["text"].as_str().unwrap().contains("私密"));
+        for path in [
+            "../outside.txt",
+            r"chapters\..\..\outside.txt",
+            "C:/outside.txt",
+            "/outside.txt",
+            r"\\server\share",
+            ".env",
+            "node_modules",
+            "README.md:secret",
+            "chapters/.. /outside.txt",
+        ] {
+            assert!(inspect("p", path).is_err(), "{path}");
+        }
+        assert!(inspect("missing", "").unwrap_err().contains("项目与行动"));
+
+        #[cfg(unix)]
+        let link = std::os::unix::fs::symlink(&fixture, root.join("escape"));
+        #[cfg(windows)]
+        let link = std::os::windows::fs::symlink_dir(&fixture, root.join("escape"));
+        if link.is_ok() {
+            assert!(inspect("p", "escape/outside.txt").is_err());
+            assert!(!inspect("p", "").unwrap().to_string().contains("escape"));
+            fs::remove_dir(root.join("escape"))
+                .or_else(|_| fs::remove_file(root.join("escape")))
+                .unwrap();
+        }
+        fs::remove_dir_all(fixture).unwrap();
+    }
+
     #[test]
     fn queries_legacy_database_without_mutating_or_creating_it() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1264,9 +1621,9 @@ mod tests {
             assert!(open_readonly(&path).await.is_err());
             assert!(!path.exists());
             let mut fixture = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path).create_if_missing(true)).await.unwrap();
-            fixture.execute("CREATE TABLE articles(id,title,collection,summary,body,tags_json,updated_at,deleted_at);
-                INSERT INTO articles VALUES('n','中文条目','notes','','同一篇中文笔记','[]','2026-11-20',NULL);
-                INSERT INTO articles VALUES('gone','中文删除','notes','','旧内容','[]','2026-11-21','2026-11-21');
+            fixture.execute("CREATE TABLE articles(id,title,collection,summary,body,tags_json,updated_at,deleted_at,project);
+                INSERT INTO articles VALUES('n','中文条目','notes','','同一篇中文笔记','[]','2026-11-20',NULL,'项目');
+                INSERT INTO articles VALUES('gone','中文删除','notes','','旧内容','[]','2026-11-21','2026-11-21','项目');
                 CREATE VIRTUAL TABLE articles_fts USING fts5(id,title);
                 INSERT INTO articles_fts VALUES('n','中文条目'),('gone','中文删除');
                 CREATE TABLE health_daily_logs(log_date,steps,sleep_start,sleep_end);
@@ -1302,7 +1659,9 @@ mod tests {
             assert_eq!(reading["focusSeconds"],300);
             assert_eq!(reading["aiBrief"]["stale"],true);
             assert!(reading["weather"].is_null());
-            let projects = query_projects(&mut connection, ProjectsInput { project_id:None,query:None }).await.unwrap();
+            let projects = query_projects(&mut connection, ProjectsInput { project_id:None,query:None }, &HashMap::from([("p".into(),"D:/资料".into())])).await.unwrap();
+            assert_eq!(projects["projects"][0]["boundFolder"],"D:/资料");
+            assert_eq!(projects["projects"][0]["linkedNoteCount"],1);
             assert_eq!(projects["projects"][0]["actions"].as_array().unwrap().len(),1);
             assert_eq!(projects["projects"][0]["actions"][0]["id"],"t");
             assert_eq!(projects["projects"][0]["logs"][0]["body"],"新日志");

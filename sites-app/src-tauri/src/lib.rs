@@ -472,6 +472,7 @@ pub fn run() {
             companion::companion_ask,
             companion::companion_action,
             companion::companion_window,
+            companion::companion_window_visible,
             companion_tts::asaba_synthesize,
             companion_stage::asaba_stage,
             companion_dictation::asaba_dictation,
