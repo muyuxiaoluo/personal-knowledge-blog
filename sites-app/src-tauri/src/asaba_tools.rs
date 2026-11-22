@@ -577,7 +577,6 @@ fn mentions_repository_path(input: &str, path: &str) -> bool {
 pub(super) struct Tools<'a> {
     pub(super) app: &'a tauri::AppHandle,
     pub(super) client: &'a reqwest::Client,
-    pub(super) key: &'a str,
     pub(super) user_input: &'a str,
     pub(super) attachments: Attachments,
     pub(super) searched: HashSet<String>,
@@ -616,9 +615,13 @@ impl Tools<'_> {
             }
             "web_search" => {
                 let args: SearchInput = decode(value)?;
-                let sources =
-                    asaba_web_search::search(self.client, self.key, &checked(args.query, 128)?, 8)
-                        .await?;
+                let query = checked(args.query, 128)?;
+                let key =
+                    tauri::async_runtime::spawn_blocking(crate::deepseek_api::deepseek_api_key)
+                        .await
+                        .map_err(|_| "无法读取联网检索凭据。")?
+                        .map_err(|_| "联网检索需要配置 DeepSeek 官方 API Key。")?;
+                let sources = asaba_web_search::search(self.client, &key, &query, 8).await?;
                 self.searched
                     .extend(sources.iter().map(|source| source.url.clone()));
                 json!({"sources":sources})

@@ -23,6 +23,10 @@ fn secret_account(kind: &str) -> Option<&'static str> {
 
 fn credential(kind: &str) -> Result<keyring::Entry, String> {
     let account = secret_account(kind).ok_or_else(|| "不支持的凭据类型".to_string())?;
+    credential_entry(account)
+}
+
+pub(crate) fn credential_entry(account: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new(SECRET_SERVICE, account)
         .map_err(|error| format!("无法访问系统凭据管理器：{error}"))
 }

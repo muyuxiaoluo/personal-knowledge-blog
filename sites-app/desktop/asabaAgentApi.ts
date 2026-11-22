@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { loadDeepSeekModelSettings } from "../app/ai-model-settings";
+import { loadAsabaProviderSettings } from "../app/asaba-provider-settings";
 import type {
   ActionConfirmResult,
   AgentSessionView,
@@ -82,10 +82,11 @@ function markActionCommitted(actionId: string, persistedRef: AsabaPersistedRef) 
 }
 
 export const asabaAgentApi = {
-  send(sessionId: string, input: string, attachments: readonly string[] = [], options?: { model?: string }) {
-    return invoke<string>("asaba_agent_send", {
-      sessionId, input, attachments, model: options?.model ?? loadDeepSeekModelSettings().defaultModel,
-    });
+  async send(sessionId: string, input: string, attachments: readonly string[] = [], options?: { model?: string }) {
+    const provider = loadAsabaProviderSettings();
+    const model = options?.model ?? provider.model;
+    if (!model) throw new Error("请在「快捷入口与工具」选择或填写此服务商的模型 ID。");
+    return invoke<string>("asaba_agent_send", { sessionId, input, attachments, model, apiBaseUrl: provider.apiBaseUrl });
   },
   cancel(runId: string) {
     return invoke<void>("asaba_agent_cancel", { runId });

@@ -953,8 +953,8 @@ export function DesktopApp() {
               setMutationRevision((value) => value + 1);
             }}
             onSaveQuickLinks={async (links) => {
-              setQuickLinks(links);
               await runtime.preferencesRepository.saveQuickLinks(links);
+              setQuickLinks(links);
             }}
             onCreateBackup={() => void createBackup()}
             onRestoreBackup={() => void restoreLatestBackup()}

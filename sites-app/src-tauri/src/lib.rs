@@ -45,6 +45,7 @@ mod database;
 mod deepseek;
 #[cfg(desktop)]
 mod deepseek_api;
+mod openai_provider;
 #[cfg(windows)]
 mod developer_mode;
 #[cfg(desktop)]
@@ -534,6 +535,8 @@ pub fn run() {
             deepseek::deepseek_show_official,
             deepseek::deepseek_release,
             deepseek_api::deepseek_api_list_models,
+            openai_provider::asaba_provider_key_status,
+            openai_provider::asaba_provider_set_key,
             deepseek_api::deepseek_api_project_create,
             deepseek_api::deepseek_api_asaba_plan,
             deepseek_api::deepseek_api_asaba_progress,

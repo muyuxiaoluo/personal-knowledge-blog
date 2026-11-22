@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { moveQuickLink, orderedQuickLinks } from "../desktop/v2/asabaQuickLinks";
 import { WorkspacePreferencesRepository } from "../app/data/workspace-preferences-repository";
 import { FOCUS_REMINDER_KEY } from "../app/focus-reminder";
 import type { SqliteDatabase, SqliteExecuteResult, SqliteValue } from "../app/data/sqlite-article-repository";
@@ -44,6 +45,34 @@ test("stores workspace identity and quick links in app metadata", async () => {
     quickLinks: [{ id: "docs", title: "文档", url: "https://example.com", category: "general", area: "web", openMode: "external", allowInsecureHttp: false, pinned: true, order: 0 }],
   });
   database.close();
+});
+
+test("persists customized order and cross-group placement for pinned shortcuts", async () => {
+  const database = new DatabaseSync(":memory:");
+  const adapter = new NodeSqliteAdapter(database);
+  try {
+    const repository = new WorkspacePreferencesRepository(adapter);
+    const links = normalizeQuickLinks([
+      { id: "ai-2", title: "AI 二", url: "https://ai2.example", area: "ai", pinned: true, order: 30 },
+      { id: "web", title: "资料", url: "https://web.example", area: "web", pinned: false, order: 40 },
+      { id: "ai-1", title: "AI 一", url: "https://ai.example", area: "ai", pinned: true, order: 20 },
+      { id: "video", title: "视频", url: "https://video.example", area: "entertainment", pinned: true, order: 10 },
+    ]);
+    const swapped = moveQuickLink(links, "ai-2", "ai-1", "before");
+    assert.ok(swapped);
+    assert.deepEqual(swapped.map(({ id }) => id), ["video", "ai-2", "ai-1", "web"]);
+    const moved = moveQuickLink(swapped, "ai-1", "video", "before");
+    assert.ok(moved);
+    assert.equal(moved[0].area, "entertainment");
+    assert.equal(moved[0].openMode, "internal");
+    await repository.saveQuickLinks(moved);
+    const saved = (await new WorkspacePreferencesRepository(adapter).getPreferences()).quickLinks ?? [];
+    assert.deepEqual(saved.map(({ order }) => order), [0, 1, 2, 3]);
+    assert.deepEqual(orderedQuickLinks(saved).filter(({ pinned }) => pinned).map(({ id }) => id), ["ai-1", "video", "ai-2"]);
+    assert.equal(moveQuickLink(saved, "ai-1", "ai-1", "before"), null);
+  } finally {
+    database.close();
+  }
 });
 
 test("stores device health reminder preferences with safe defaults", async () => {

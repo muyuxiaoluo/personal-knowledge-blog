@@ -977,7 +977,7 @@ export class SqliteProjectRepository implements ProjectRepository {
     }
   }
 
-  async completeMilestone(id: string, logBody: string): Promise<Milestone | null> {
+  async completeMilestone(id: string, logBody: string, edit?: Pick<Milestone, "title" | "dueDate" | "dueDateKind">): Promise<Milestone | null> {
     this.indexCache.clear();
     const text = logBody.trim();
     if (!text) throw new ProjectRepositoryError("阶段完成记录不能为空", "invalid_data");
@@ -990,6 +990,7 @@ export class SqliteProjectRepository implements ProjectRepository {
       const current = rows[0];
       if (!current) throw new ProjectRepositoryError("没有找到这个阶段", "invalid_data");
       if (current.status === "completed") return null;
+      if (edit && !edit.title.trim()) throw new ProjectRepositoryError("里程碑名称不能为空", "invalid_data");
 
       const milestones = await this.database.select<MilestoneRow>(
         "SELECT * FROM project_milestones WHERE project_id = ? ORDER BY sort_order ASC, created_at ASC",
@@ -1002,10 +1003,12 @@ export class SqliteProjectRepository implements ProjectRepository {
       const now = this.now();
       const nextReviewDate = project?.review_date || "";
       const statements: SqliteStatement[] = [
-        {
-          sql: "UPDATE project_milestones SET status = 'completed', updated_at = ? WHERE id = ?",
-          bindValues: [now, id],
-        },
+        edit
+          ? milestoneWriteStatement({ ...rowToMilestone(current), title: edit.title.trim(), dueDate: edit.dueDate, dueDateKind: edit.dueDateKind, status: "completed", updatedAt: now })
+          : {
+            sql: "UPDATE project_milestones SET status = 'completed', updated_at = ? WHERE id = ?",
+            bindValues: [now, id],
+          },
       ];
       if (next) {
         statements.push({

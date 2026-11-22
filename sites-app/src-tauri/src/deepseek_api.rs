@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::HashSet, time::Duration};
 
-const API_ROOT: &str = "https://api.deepseek.com";
+use crate::openai_provider::{valid_model_id as valid_model, OpenAiProvider, DEFAULT_API_BASE_URL};
 const MAX_INPUT_BYTES: usize = 64 * 1024;
 const MAX_OUTPUT_BYTES: usize = 128 * 1024;
 
@@ -115,11 +115,18 @@ pub struct StructuredProjectRequest {
 }
 
 #[tauri::command]
-pub async fn deepseek_api_list_models() -> Result<Vec<DeepSeekApiModel>, String> {
-    let api_key = deepseek_api_key()?;
-    let response = api_client()?
-        .get(format!("{API_ROOT}/models"))
-        .bearer_auth(api_key)
+pub async fn deepseek_api_list_models(
+    api_base_url: Option<String>,
+) -> Result<Vec<DeepSeekApiModel>, String> {
+    let provider = OpenAiProvider::parse(api_base_url.as_deref())?;
+    let api_key = provider.api_key()?;
+    let response = provider
+        .request(
+            &api_client()?,
+            reqwest::Method::GET,
+            "/models",
+            api_key.as_deref(),
+        )
         .send()
         .await
         .map_err(map_transport_error)?;
@@ -127,10 +134,18 @@ pub async fn deepseek_api_list_models() -> Result<Vec<DeepSeekApiModel>, String>
     let body = response
         .text()
         .await
-        .map_err(|error| format!("无法读取 DeepSeek 模型列表：{error}"))?;
-    ensure_success(status, "读取模型列表", &body)?;
-    let parsed: ModelListResponse = serde_json::from_str(&body)
-        .map_err(|_| "DeepSeek 返回了无法识别的模型列表。".to_string())?;
+        .map_err(|error| format!("无法读取模型列表：{error}"))?;
+    if !status.is_success() {
+        return Err(match status {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                "服务商未接受 API Key，请检查设置。".into()
+            }
+            StatusCode::NOT_FOUND => "服务商未提供 /models，可手动填写模型 ID。".into(),
+            status => format!("读取模型列表失败（HTTP {status}）。"),
+        });
+    }
+    let parsed: ModelListResponse =
+        serde_json::from_str(&body).map_err(|_| "服务商返回了无法识别的模型列表。".to_string())?;
     let mut models: Vec<DeepSeekApiModel> = parsed
         .data
         .into_iter()
@@ -142,8 +157,9 @@ pub async fn deepseek_api_list_models() -> Result<Vec<DeepSeekApiModel>, String>
         })
         .collect();
     models.sort_by(|left, right| left.id.cmp(&right.id));
+    models.dedup_by(|left, right| left.id == right.id);
     if models.is_empty() {
-        return Err("DeepSeek 当前没有返回可用模型，请稍后手动重试。".into());
+        return Err("服务商当前没有返回可用模型，可手动填写模型 ID。".into());
     }
     Ok(models)
 }
@@ -434,7 +450,7 @@ fn asaba_progress_requires_evidence_from_the_selected_project() {
 #[ignore = "requires the configured DeepSeek account; sends synthetic project fixtures only"]
 fn asaba_progress_live_synthetic_projects() {
     tauri::async_runtime::block_on(async {
-        let models = deepseek_api_list_models()
+        let models = deepseek_api_list_models(None)
             .await
             .expect("DeepSeek 模型清单不可用");
         let model = models
@@ -631,7 +647,7 @@ pub async fn deepseek_api_recognize_meal(
     let api_key = deepseek_api_key()?;
     let body = meal_recognition_request(&image_data_url);
     let response = api_client()?
-        .post(format!("{API_ROOT}/responses"))
+        .post(format!("{DEFAULT_API_BASE_URL}/responses"))
         .bearer_auth(api_key)
         .json(&body)
         .send()
@@ -823,7 +839,7 @@ async fn generate_structured(
         "stream": false
     });
     let response = api_client()?
-        .post(format!("{API_ROOT}/responses"))
+        .post(format!("{DEFAULT_API_BASE_URL}/responses"))
         .bearer_auth(api_key)
         .json(&body)
         .send()
@@ -1352,6 +1368,7 @@ fn validate_references(
 
 pub(crate) fn api_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(45))
         .build()
         .map_err(|error| format!("无法准备 DeepSeek 请求：{error}"))
@@ -1367,19 +1384,11 @@ pub(crate) fn deepseek_api_key() -> Result<String, String> {
     })
 }
 
-fn valid_model(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 100
-        && value.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
-        })
-}
-
 pub(crate) fn map_transport_error(error: reqwest::Error) -> String {
     if error.is_timeout() {
-        "DeepSeek 请求超时，现有数据未改动，请手动重试。".into()
+        "AI 服务请求超时，请手动重试。".into()
     } else {
-        format!("无法连接 DeepSeek：{error}")
+        format!("无法连接 AI 服务：{}", error.without_url())
     }
 }
 

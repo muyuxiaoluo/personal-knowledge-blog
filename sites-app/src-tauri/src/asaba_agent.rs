@@ -2,7 +2,8 @@ use crate::{
     asaba_profile,
     asaba_tools::{self, ActionCard, ActionPlan, Attachments, PersistedRef, ToolOutput, Tools},
     companion_worker,
-    deepseek_api::{api_client, deepseek_api_key, map_transport_error},
+    deepseek_api::{api_client, map_transport_error},
+    openai_provider::{valid_model_id, OpenAiProvider},
 };
 use chrono::Utc;
 use futures_util::StreamExt;
@@ -301,12 +302,8 @@ fn resolve_model(model: Option<String>) -> Result<String, String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(DEFAULT_MODEL);
-    if model.len() > 100
-        || !model
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-    {
-        return Err("DeepSeek 模型名称无效。".into());
+    if !valid_model_id(model) {
+        return Err("模型 ID 无效。".into());
     }
     Ok(model.into())
 }
@@ -319,6 +316,7 @@ pub(crate) async fn asaba_agent_send(
     input: String,
     attachments: Vec<String>,
     model: Option<String>,
+    api_base_url: Option<String>,
 ) -> Result<String, String> {
     allow_window(window.label())?;
     validate_session_id(&session_id)?;
@@ -327,6 +325,7 @@ pub(crate) async fn asaba_agent_send(
         return Err("请输入不超过 16 KiB 的对话内容。".into());
     }
     let model = resolve_model(model)?;
+    let provider = OpenAiProvider::parse(api_base_url.as_deref())?;
     let attachments = tauri::async_runtime::spawn_blocking(move || Attachments::open(attachments))
         .await
         .map_err(|_| "无法准备附件。")??;
@@ -384,6 +383,7 @@ pub(crate) async fn asaba_agent_send(
         record,
         attachments,
         model,
+        provider,
         history,
         receiver,
     ));
@@ -495,6 +495,7 @@ async fn run_background(
     record: StoredRun,
     attachments: Attachments,
     model: String,
+    provider: OpenAiProvider,
     history: Vec<Value>,
     mut cancel: watch::Receiver<bool>,
 ) {
@@ -506,17 +507,21 @@ async fn run_background(
         status_text: "正在理解请求",
     });
     let work = async {
-        let key = tauri::async_runtime::spawn_blocking(deepseek_api_key)
-            .await
-            .map_err(|_| "无法读取 DeepSeek 凭据。")??;
+        let (provider, key) = tauri::async_runtime::spawn_blocking(move || {
+            let key = provider.api_key()?;
+            Ok::<_, String>((provider, key))
+        })
+        .await
+        .map_err(|_| "无法读取服务商凭据。")??;
         let client = api_client()?;
         let messages = conversation_messages(history, &record.input, &record.attachment_list);
         let mut backend = LiveBackend {
             model: &model,
+            provider: &provider,
+            key: key.as_deref(),
             tools: Tools {
                 app: &app,
                 client: &client,
-                key: &key,
                 user_input: &record.input,
                 attachments,
                 searched: HashSet::new(),
@@ -951,13 +956,15 @@ async fn run_turn(
 
 struct LiveBackend<'a> {
     model: &'a str,
+    provider: &'a OpenAiProvider,
+    key: Option<&'a str>,
     tools: Tools<'a>,
 }
 
-fn chat_body(model: &str, messages: &[Value], tools: bool) -> Value {
+fn chat_body(model: &str, messages: &[Value], tools: bool, deepseek: bool) -> Value {
     let mut body = json!({"model":model,"messages":messages,"stream":true,"max_tokens":4096,
         "tools":asaba_tools::tool_definitions(),"tool_choice":if tools { "auto" } else { "none" }});
-    if matches!(model, "deepseek-flash" | "deepseek-v4-pro") {
+    if deepseek && matches!(model, "deepseek-flash" | "deepseek-v4-pro") {
         body["thinking"] = json!({"type":"disabled"});
     }
     body
@@ -970,16 +977,24 @@ impl Backend for LiveBackend<'_> {
         tools: bool,
         delta: impl Fn(&str) + Send,
     ) -> Result<Completion, String> {
-        let body = serde_json::to_vec(&chat_body(self.model, messages, tools))
-            .map_err(|_| "无法准备 DeepSeek 请求。")?;
+        let body = serde_json::to_vec(&chat_body(
+            self.model,
+            messages,
+            tools,
+            self.provider.is_deepseek(),
+        ))
+        .map_err(|_| "无法准备 DeepSeek 请求。")?;
         if body.len() > MAX_CONTEXT_BYTES {
             return Err("浅羽上下文超出大小上限，请缩小本次请求范围。".into());
         }
         let response = self
-            .tools
-            .client
-            .post("https://api.deepseek.com/chat/completions")
-            .bearer_auth(self.tools.key)
+            .provider
+            .request(
+                self.tools.client,
+                reqwest::Method::POST,
+                "/chat/completions",
+                self.key,
+            )
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body)
             .send()
@@ -988,11 +1003,11 @@ impl Backend for LiveBackend<'_> {
         let status = response.status();
         if !status.is_success() {
             return Err(match status.as_u16() {
-                400 | 422 => "DeepSeek 拒绝了该模型或工具请求，请检查模型设置。".into(),
-                401 | 403 => "DeepSeek 未接受 API Key，请检查设置。".into(),
-                402 => "DeepSeek 账户余额不足。".into(),
-                429 => "DeepSeek 请求过多，请稍后重试。".into(),
-                _ => format!("DeepSeek 请求失败（HTTP {status}）。"),
+                400 | 422 => "服务商拒绝了该模型或工具请求，请检查模型设置。".into(),
+                401 | 403 => "服务商未接受 API Key，请检查设置。".into(),
+                402 => "服务商账户余额不足。".into(),
+                429 => "服务商请求过多，请稍后重试。".into(),
+                _ => format!("服务商请求失败（HTTP {status}）。"),
             });
         }
         let mut stream = response.bytes_stream();
@@ -1193,14 +1208,14 @@ mod tests {
         );
         assert!(resolve_model(Some("other model".into())).is_err());
         assert_eq!(
-            chat_body("deepseek-v4-pro", &[], true)["thinking"]["type"],
+            chat_body("deepseek-v4-pro", &[], true, true)["thinking"]["type"],
             "disabled"
         );
-        assert!(chat_body("another-compatible-model", &[], true)
+        assert!(chat_body("deepseek-v4-pro", &[], true, false)
             .get("thinking")
             .is_none());
         assert_eq!(
-            chat_body("another-compatible-model", &[], false)["tool_choice"],
+            chat_body("another-compatible-model", &[], false, false)["tool_choice"],
             "none"
         );
     }

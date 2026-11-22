@@ -78,9 +78,9 @@ export async function resolveAvailableDeepSeekModel(
   return selected;
 }
 
-export function loadCachedDeepSeekModels(): { models: DeepSeekModel[]; fresh: boolean } | null {
+export function loadCachedDeepSeekModels(apiBaseUrl?: string): { models: DeepSeekModel[]; fresh: boolean } | null {
   try {
-    const parsed = JSON.parse(localStorage.getItem(MODELS_KEY) || "null") as { models?: DeepSeekModel[]; fetchedAt?: string } | null;
+    const parsed = JSON.parse(localStorage.getItem(modelCacheKey(apiBaseUrl)) || "null") as { models?: DeepSeekModel[]; fetchedAt?: string } | null;
     if (!parsed?.models?.length || !parsed.fetchedAt) return null;
     return { models: parsed.models, fresh: Date.now() - new Date(parsed.fetchedAt).getTime() < MODEL_CACHE_TTL };
   } catch {
@@ -88,15 +88,16 @@ export function loadCachedDeepSeekModels(): { models: DeepSeekModel[]; fresh: bo
   }
 }
 
-export function cacheDeepSeekModels(models: DeepSeekModel[]) {
-  localStorage.setItem(MODELS_KEY, JSON.stringify({ models, fetchedAt: new Date().toISOString() }));
+export function cacheDeepSeekModels(models: DeepSeekModel[], apiBaseUrl?: string) {
+  localStorage.setItem(modelCacheKey(apiBaseUrl), JSON.stringify({ models, fetchedAt: new Date().toISOString() }));
 }
 
-function normalizedModel(value: unknown) {
-  if (typeof value !== "string" || !/^[a-zA-Z0-9._-]{1,100}$/.test(value.trim())) return "";
+function modelCacheKey(apiBaseUrl?: string) {
+  return !apiBaseUrl || apiBaseUrl === "https://api.deepseek.com" ? MODELS_KEY : MODELS_KEY + ":" + apiBaseUrl;
+}
+
+export function normalizedModel(value: unknown) {
+  if (typeof value !== "string") return "";
   const model = value.trim();
-  if (["deepseek-v4-flash", "deepseek-v4-flash-vision-exp", "deepseek-v4-pro"].includes(model)) {
-    return "deepseek-flash";
-  }
-  return model;
+  return /^[a-zA-Z0-9._:/-]{1,200}$/.test(model) ? model : "";
 }

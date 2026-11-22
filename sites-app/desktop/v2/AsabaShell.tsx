@@ -4,7 +4,6 @@ import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import asabaAvatar from "../asaba.webp";
-import { loadDeepSeekModelSettings, saveDeepSeekModelSettings } from "../../app/ai-model-settings";
 import { rainVerdict } from "../../app/dashboard-helpers";
 import type { AiBriefSnapshot, WeatherSnapshot } from "../../app/dashboard-types";
 import type { DashboardRepository } from "../../app/data/dashboard-repository";
@@ -13,16 +12,18 @@ import type { HealthRepository } from "../../app/data/health-repository";
 import type { SqliteArticleRepository } from "../../app/data/sqlite-article-repository";
 import type { SqliteProjectRepository } from "../../app/data/sqlite-project-repository";
 import { localDate } from "../../app/date-helpers";
-import type { ModelBalance } from "../../app/integration-types";
 import type { ProjectDetail, ProjectSummary } from "../../app/project-types";
 import type { StoredArticle } from "../../app/types";
-import { inferQuickLinkCategory, type QuickLink, type ToolArea } from "../../app/workspace-preferences";
+import type { QuickLink } from "../../app/workspace-preferences";
 import { asabaAgentApi } from "../asabaAgentApi";
 import { companionApi } from "../companionApi";
-import { Button, SelectMenu, useConfirmDialog } from "../DesktopControls";
-import { desktopApi, openQuickLink } from "../integrationApi";
+import { Button, useConfirmDialog } from "../DesktopControls";
+import { openQuickLink } from "../integrationApi";
 import type { LifeView } from "./AsabaLifeView";
 import { projectProgressPrompt, upcomingProjectActions } from "./asabaProjectList";
+import { AsabaQuickLinkIcon } from "./AsabaQuickLinkIcon";
+import { orderedQuickLinks } from "./asabaQuickLinks";
+import { formatBalanceAmount, useAsabaProvider } from "./useAsabaProvider";
 import { useAsabaPetVisibility } from "./useAsabaPetVisibility";
 import { AsabaActionCardView } from "./AsabaActionCardView";
 import { useAsabaAgent, type AgentMood } from "./useAsabaAgent";
@@ -32,6 +33,8 @@ const AiMarkdown = lazy(async () => ({ default: (await import("../AiMarkdown")).
 const AsabaNotesPane = lazy(() => import("./AsabaNotesPane"));
 const AsabaProjectPanel = lazy(() => import("./AsabaProjectPanel"));
 const AsabaLifeView = lazy(() => import("./AsabaLifeView"));
+const AsabaQuickLinksCard = lazy(() => import("./AsabaQuickLinksCard"));
+const AsabaModelCard = lazy(() => import("./AsabaModelCard"));
 
 type ShellTab = "hub" | "projects" | "memory" | "sensors";
 type ProjectViewMode = "active" | "archived";
@@ -78,19 +81,6 @@ const PAT_LINES = [
   "信息再多也不用慌，我来帮你挑出最值得看的那几条。",
 ];
 
-const MODEL_OPTIONS = [
-  { value: "deepseek-flash", label: "DeepSeek Flash（默认 · 高性价比）" },
-  { value: "deepseek-chat", label: "DeepSeek Chat" },
-  { value: "deepseek-reasoner", label: "DeepSeek Reasoner" },
-];
-
-const LINK_AREA_OPTIONS: Array<{ value: ToolArea; label: string }> = [
-  { value: "entertainment", label: "娱乐窗口（内置捕获）" },
-  { value: "ai", label: "AI 工具" },
-  { value: "development", label: "开发常用" },
-  { value: "web", label: "常用网页" },
-];
-
 const STARTER_PROMPTS = [
   { label: "🎯 明年求职做什么项目？", text: "结合我的个人档案和已有项目，帮我规划一个适合明年投简历求职的项目方向。" },
   { label: "◈ 查查手头项目卡在哪", text: "帮我看看我现在正在推进的项目做到哪一步了，下一步最该先做什么？" },
@@ -100,13 +90,6 @@ const STARTER_PROMPTS = [
 function fileNameOf(filePath: string) {
   const parts = filePath.split(/[\\/]/);
   return parts[parts.length - 1] || filePath;
-}
-
-function formatBalanceAmount(balance: ModelBalance | null) {
-  if (!balance) return "未读取";
-  if (!balance.available) return balance.message || "暂不可用";
-  const prefix = balance.currency === "CNY" ? "¥" : balance.currency === "USD" ? "$" : `${balance.currency} `;
-  return `${prefix}${balance.amount}`;
 }
 
 export function AsabaShell({
@@ -149,6 +132,7 @@ export function AsabaShell({
   const [projectView, setProjectView] = useState<ProjectViewMode>("active");
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [selectedProject, setSelectedProject] = useState<ProjectDetail | null>(null);
+  const [projectReadError, setProjectReadError] = useState(false);
   const [projectRevision, setProjectRevision] = useState(0);
   const [folders, setFolders] = useState<Map<string, string | null>>(new Map());
   const locallyChangedFolders = useRef(new Set<string>());
@@ -160,6 +144,7 @@ export function AsabaShell({
   const [profileSaving, setProfileSaving] = useState(false);
   const [noteQuery, setNoteQuery] = useState("");
   const [notes, setNotes] = useState<StoredArticle[]>([]);
+  const [noteFocusId, setNoteFocusId] = useState<string | null>(null);
   const noteRequest = useRef(0);
 
   // Sensors, DeepSeek Balance & Quick Links state
@@ -170,18 +155,9 @@ export function AsabaShell({
     aiBriefItems: [],
     onlineCount: 0,
   });
-  const [hasDeepSeekKey, setHasDeepSeekKey] = useState<boolean | null>(null);
-  const [balance, setBalance] = useState<ModelBalance | null>(null);
-  const [balanceLoading, setBalanceLoading] = useState(false);
-  const [keyDraft, setKeyDraft] = useState("");
-  const [keySaving, setKeySaving] = useState(false);
-  const [defaultModel, setDefaultModel] = useState(() => loadDeepSeekModelSettings().defaultModel);
+  const provider = useAsabaProvider(setNotice);
+  const { official, hasKey: hasDeepSeekKey, balance, balanceLoading, refreshBalance } = provider;
   const pet = useAsabaPetVisibility(setNotice);
-
-  // Add quick link mini-form state
-  const [newLinkTitle, setNewLinkTitle] = useState("");
-  const [newLinkUrl, setNewLinkUrl] = useState("");
-  const [newLinkArea, setNewLinkArea] = useState<ToolArea>("web");
 
   const streamEndRef = useRef<HTMLDivElement>(null);
   const prevBusyRef = useRef(false);
@@ -242,20 +218,6 @@ export function AsabaShell({
     else void loadNotes(noteQuery);
     onRepositoryChange?.();
   }
-
-  const refreshBalance = useCallback(async (silent = false) => {
-    setBalanceLoading(true);
-    try {
-      const next = await desktopApi.balances.deepseek();
-      setBalance(next);
-    } catch (err) {
-      if (!silent) {
-        setNotice(err instanceof Error ? err.message : "无法读取 DeepSeek 余额");
-      }
-    } finally {
-      setBalanceLoading(false);
-    }
-  }, []);
 
   const ambientRequest = useRef(0);
   const loadAmbient = useCallback(async () => {
@@ -356,11 +318,7 @@ export function AsabaShell({
       setProfileText(text);
       setProfileLoaded(true);
     }).catch(() => setProfileLoaded(true));
-    void desktopApi.secrets.status("deepseek_api_key").then((ready) => {
-      setHasDeepSeekKey(ready);
-      if (ready) void refreshBalance(true);
-    }).catch(() => setHasDeepSeekKey(null));
-  }, [loadAmbient, loadProjects, refreshBalance, dataRevision]);
+  }, [loadAmbient, loadProjects, dataRevision]);
 
   useEffect(() => {
     if (!selectedProjectId) {
@@ -368,12 +326,16 @@ export function AsabaShell({
       return;
     }
     let active = true;
+    setProjectReadError(false);
     void projectRepository.get(selectedProjectId).then((detail) => {
-      if (active) setSelectedProject(detail);
+      if (active) {
+        setSelectedProject(detail);
+        setProjectReadError(!detail);
+      }
     }).catch(() => {
       if (active) {
         setSelectedProject(null);
-        setNotice("无法读取项目详情。");
+        setProjectReadError(true);
       }
     });
     return () => { active = false; };
@@ -403,7 +365,7 @@ export function AsabaShell({
   const pendingActions = useMemo(() => upcomingProjectActions(projects, localDate()), [projects]);
 
   const pinnedQuickLinks = useMemo(
-    () => [...quickLinks].sort((a, b) => a.order - b.order).filter((item) => item.pinned).slice(0, 6),
+    () => orderedQuickLinks(quickLinks).filter((item) => item.pinned).slice(0, 6),
     [quickLinks],
   );
 
@@ -538,75 +500,12 @@ export function AsabaShell({
     }
   }
 
-  async function handleAddQuickLink() {
-    const title = newLinkTitle.trim();
-    let url = newLinkUrl.trim();
-    if (!title || !url) return;
-    if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
-    try {
-      new URL(url);
-    } catch {
-      setNotice("请输入有效的网址链接。");
-      return;
-    }
-    const next: QuickLink = {
-      id: `link-${crypto.randomUUID()}`,
-      title,
-      url,
-      category: inferQuickLinkCategory(url),
-      area: newLinkArea,
-      openMode: newLinkArea === "entertainment" ? "internal" : "external",
-      allowInsecureHttp: url.startsWith("http://"),
-      pinned: true,
-      order: quickLinks.reduce((max, item) => Math.max(max, item.order), -1) + 1,
-    };
-    await onSaveQuickLinks([...quickLinks, next]);
-    setNewLinkTitle("");
-    setNewLinkUrl("");
-    setNotice(`已添加常用入口「${title}」。`);
-  }
-
-  async function handleTogglePinLink(id: string) {
-    await onSaveQuickLinks(
-      quickLinks.map((item) => (item.id === id ? { ...item, pinned: !item.pinned } : item)),
-    );
-  }
-
-  async function handleDeleteQuickLink(link: QuickLink) {
-    await onSaveQuickLinks(quickLinks.filter((item) => item.id !== link.id));
-    setNotice(`已移除「${link.title}」。`);
-  }
-
-  async function handleSaveApiKey() {
-    const trimmed = keyDraft.trim();
-    if (!trimmed) return;
-    setKeySaving(true);
-    try {
-      await desktopApi.secrets.set("deepseek_api_key", trimmed);
-      setHasDeepSeekKey(true);
-      setKeyDraft("");
-      setNotice("DeepSeek API Key 已安全存入系统凭据管理器。");
-      void refreshBalance(true);
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : "保存 API Key 失败");
-    } finally {
-      setKeySaving(false);
-    }
-  }
-
-  function handleModelChange(model: string) {
-    const current = loadDeepSeekModelSettings();
-    const saved = saveDeepSeekModelSettings({ ...current, defaultModel: model });
-    setDefaultModel(saved.defaultModel);
-    setNotice(`浅羽默认大脑已切换为 ${saved.defaultModel}`);
-  }
-
   const displayMood: AgentMood | "happy" = patLine && agent.mood === "idle" ? "happy" : agent.mood;
   const stageSpeech = agent.statusText
     ? agent.statusText
     : patLine
       ? patLine
-      : hasDeepSeekKey === false
+      : official && hasDeepSeekKey === false
         ? "去「快捷与工具」填一下 DeepSeek Key，我就能开动啦~"
         : `${displayName ? `${displayName}，` : ""}${ambient.weatherLine}。丢一句想法给我，我去帮你筛和安排。`;
 
@@ -666,7 +565,7 @@ export function AsabaShell({
             <Button
               variant={activeNavTab === "memory" ? "primary" : "ghost"}
               className={`asaba-v2-nav-item${activeNavTab === "memory" ? " is-active" : ""}`}
-              onClick={() => setTab("memory")}
+              onClick={() => { setNoteFocusId(null); setTab("memory"); }}
             >
               <span>▤ 笔记与资料</span>
               <small>{notes.length}</small>
@@ -698,7 +597,7 @@ export function AsabaShell({
                     onClick={() => void handleOpenLink(link)}
                     title={link.area === "entertainment" ? `在娱乐窗口打开 ${link.title}` : link.url}
                   >
-                    {link.area === "entertainment" ? "▶ " : ""}{link.title}
+                    <AsabaQuickLinkIcon link={link} /><span>{link.title}</span>
                   </Button>
                 ))}
               </div>
@@ -718,7 +617,7 @@ export function AsabaShell({
                 <Button size="small" variant="ghost" aria-pressed={lifeView === "wealth"} onClick={() => setLifeView("wealth")}>财富</Button>
               </div>
             </nav>
-            <div className="asaba-v2-ambient-row asaba-v2-balance-row">
+            {official && <div className="asaba-v2-ambient-row asaba-v2-balance-row">
               <span>DeepSeek 余额</span>
               <div className="asaba-v2-balance-val">
                 <strong title={balance?.available ? `现金 ${balance.cashAmount} · 赠金 ${balance.grantedAmount}` : undefined}>
@@ -735,7 +634,7 @@ export function AsabaShell({
                   ↻
                 </Button>
               </div>
-            </div>
+            </div>}
           </div>
           <div className="asaba-v2-account-wrap">{accountDock}</div>
         </footer>
@@ -936,7 +835,28 @@ export function AsabaShell({
         )}
 
         {/* TAB 2: PROJECTS & ACTIONS (Active Only + Dedicated Archive & Delete) */}
-        {!lifeView && tab === "projects" && (
+        {!lifeView && tab === "projects" && selectedProjectId && (
+          <Suspense fallback={<p role="status">正在打开项目详情…</p>}>
+            {selectedProject?.project.id === selectedProjectId ? (
+              <AsabaProjectPanel
+                key={selectedProjectId} detail={selectedProject} repository={projectRepository} articles={articleRepository}
+                revision={dataRevision + projectRevision} folder={folders.get(selectedProjectId)} agentBusy={agent.busy}
+                onChange={projectsChanged} onNotice={setNotice} onClose={() => setSelectedProjectId(null)}
+                onFolderChange={(folder) => updateFolder(selectedProjectId, folder)}
+                onAsk={() => void handleSend(projectProgressPrompt(selectedProject.project))}
+                onAnalyze={() => void handleSend(projectProgressPrompt(selectedProject.project, true))}
+                onOpenNote={(id) => { setNoteFocusId(id); setNoteQuery(""); setTab("memory"); }}
+              />
+            ) : (
+              <section className="asaba-v2-section">
+                <Button size="small" variant="ghost" onClick={() => setSelectedProjectId(null)}>← 返回项目列表</Button>
+                <p role="status">{projectReadError ? "无法读取项目详情。" : "正在打开项目详情…"}</p>
+              </section>
+            )}
+          </Suspense>
+        )}
+
+        {!lifeView && tab === "projects" && !selectedProjectId && (
           <section className="asaba-v2-section">
             <header className="asaba-v2-page-head">
               <div>
@@ -1006,7 +926,7 @@ export function AsabaShell({
                   visibleProjects.map((item) => (
                     <article
                       key={item.id}
-                      className={`asaba-v2-card asaba-v2-project-card${selectedProjectId === item.id ? " is-selected" : ""}`}
+                      className="asaba-v2-card asaba-v2-project-card"
                     >
                       <div className="asaba-v2-card-head">
                         <span className="asaba-v2-pill">
@@ -1063,24 +983,13 @@ export function AsabaShell({
                 )}
               </div>
 
-              {selectedProject && selectedProject.project.id === selectedProjectId && (
-                <Suspense fallback={<p role="status">正在打开项目详情…</p>}>
-                  <AsabaProjectPanel
-                    key={selectedProjectId} detail={selectedProject} repository={projectRepository}
-                    folder={folders.get(selectedProjectId)} agentBusy={agent.busy}
-                    onChange={projectsChanged} onNotice={setNotice} onClose={() => setSelectedProjectId(null)}
-                    onFolderChange={(folder) => updateFolder(selectedProjectId, folder)}
-                    onAnalyze={() => void handleSend(projectProgressPrompt(selectedProject.project, true))}
-                  />
-                </Suspense>
-              )}
             </div>
           </section>
         )}
 
         {!lifeView && tab === "memory" && (
           <Suspense fallback={<p role="status">正在打开笔记与资料…</p>}>
-            <AsabaNotesPane repository={articleRepository} notes={notes} projects={projects} query={noteQuery}
+            <AsabaNotesPane initialNoteId={noteFocusId} repository={articleRepository} notes={notes} projects={projects} query={noteQuery}
               onSearch={setNoteQuery} onChanged={notesChanged} onNotice={setNotice} onOpenProfile={() => setProfileOpen(true)} />
           </Suspense>
         )}
@@ -1091,7 +1000,7 @@ export function AsabaShell({
             <header className="asaba-v2-page-head">
               <div>
                 <h1>快捷入口与工具</h1>
-                <p>保留你的娱乐窗口与常用网址，集中查看 DeepSeek 余额、模型设置与数据备份。</p>
+                <p>整理常用网址，配置 AI 服务商与数据备份。</p>
               </div>
               <div className="asaba-v2-head-actions">
                 <Button size="small" variant="secondary" onClick={() => setProfileOpen(true)}>
@@ -1101,103 +1010,14 @@ export function AsabaShell({
             </header>
 
             <div className="asaba-v2-sensors-scroll">
-              {/* Quick Links & Entertainment Manager */}
-              <article className="asaba-v2-card asaba-v2-sensor-card">
-                <div className="asaba-v2-card-head">
-                  <span className="asaba-v2-pill">娱乐窗口与常用网址</span>
-                  <span className="asaba-v2-card-meta">置顶的入口会直接显示在左侧栏</span>
-                </div>
-
-                <div className="asaba-v2-links-grid">
-                  {[...quickLinks].sort((a, b) => a.order - b.order).map((link) => (
-                    <div key={link.id} className="asaba-v2-link-tile">
-                      <div className="asaba-v2-link-info">
-                        <strong>{link.area === "entertainment" ? "▶ " : ""}{link.title}</strong>
-                        <small>{link.area === "entertainment" ? "娱乐窗口" : link.openMode === "internal" ? "内置窗口" : "浏览器打开"}</small>
-                      </div>
-                      <div className="asaba-v2-link-ops">
-                        <Button size="small" variant="secondary" onClick={() => void handleOpenLink(link)}>打开</Button>
-                        <Button size="small" variant="ghost" onClick={() => void handleTogglePinLink(link.id)}>
-                          {link.pinned ? "取消置顶" : "置顶"}
-                        </Button>
-                        <Button size="small" variant="ghost" iconOnly aria-label={`删除 ${link.title}`} onClick={() => void handleDeleteQuickLink(link)}>×</Button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-
-                <div className="asaba-v2-add-link-row">
-                  <input
-                    value={newLinkTitle}
-                    placeholder="名称（如 B站 / 论文库）"
-                    onChange={(e) => setNewLinkTitle(e.target.value)}
-                  />
-                  <input
-                    value={newLinkUrl}
-                    placeholder="网址（https://...）"
-                    onChange={(e) => setNewLinkUrl(e.target.value)}
-                  />
-                  <SelectMenu
-                    label="打开方式"
-                    value={newLinkArea}
-                    options={LINK_AREA_OPTIONS}
-                    onChange={(value) => setNewLinkArea(value as ToolArea)}
-                  />
-                  <Button size="small" variant="primary" disabled={!newLinkTitle.trim() || !newLinkUrl.trim()} onClick={() => void handleAddQuickLink()}>
-                    添加入口
-                  </Button>
-                </div>
-              </article>
+              <Suspense fallback={<p role="status">正在打开快捷入口…</p>}>
+                <AsabaQuickLinksCard links={quickLinks} onOpen={(link) => void handleOpenLink(link)} onSave={onSaveQuickLinks} onNotice={setNotice} />
+              </Suspense>
 
               <div className="asaba-v2-sensors-grid">
-                {/* DeepSeek Brain & Balance Card */}
-                <article className="asaba-v2-card asaba-v2-sensor-card">
-                  <div className="asaba-v2-card-head">
-                    <span className="asaba-v2-pill">DeepSeek 大脑与余额</span>
-                    <Button size="small" variant="ghost" disabled={balanceLoading || hasDeepSeekKey === false} onClick={() => void refreshBalance(false)}>
-                      {balanceLoading ? "刷新中…" : "↻ 刷新余额"}
-                    </Button>
-                  </div>
-
-                  <div className="asaba-v2-sensor-rows">
-                    <div className="asaba-v2-ambient-row">
-                      <span>当前可用余额</span>
-                      <strong className="asaba-v2-balance-big">
-                        {hasDeepSeekKey === false ? "尚未配置 Key" : formatBalanceAmount(balance)}
-                      </strong>
-                    </div>
-                    {balance?.available && (
-                      <div className="asaba-v2-ambient-row">
-                        <span>余额构成</span>
-                        <strong>充值 {balance.cashAmount} · 赠金 {balance.grantedAmount}</strong>
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="asaba-v2-field">
-                    <span>默认思考模型</span>
-                    <SelectMenu
-                      label="默认思考模型"
-                      value={defaultModel}
-                      options={MODEL_OPTIONS}
-                      onChange={handleModelChange}
-                    />
-                  </div>
-                  <div className="asaba-v2-field">
-                    <span>{hasDeepSeekKey ? "更新 DeepSeek API Key" : "填写 DeepSeek API Key"}</span>
-                    <div className="asaba-v2-quick-add">
-                      <input
-                        type="password"
-                        value={keyDraft}
-                        placeholder="sk-..."
-                        onChange={(e) => setKeyDraft(e.target.value)}
-                      />
-                      <Button size="small" variant="primary" disabled={keySaving || !keyDraft.trim()} onClick={() => void handleSaveApiKey()}>
-                        {keySaving ? "保存中…" : "保存 Key"}
-                      </Button>
-                    </div>
-                  </div>
-                </article>
+                <Suspense fallback={<p role="status">正在打开模型设置…</p>}>
+                  <AsabaModelCard key={provider.settings.apiBaseUrl} provider={provider} onNotice={setNotice} />
+                </Suspense>
 
                 {/* Ambient Sensors & Legacy Fallback */}
                 <article className="asaba-v2-card asaba-v2-sensor-card">

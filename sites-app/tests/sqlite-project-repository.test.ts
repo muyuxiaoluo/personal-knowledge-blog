@@ -605,9 +605,15 @@ test("completes the current stage, advances the route, and keeps unfinished acti
     updatedAt: "",
   });
 
-  const activated = await repository.completeMilestone(current.id, `完成阶段：${current.title}`);
+  const activated = await repository.completeMilestone(current.id, `完成阶段：${current.title}`, {
+    title: " 更新后的里程碑 ", dueDate: "2026-09-01", dueDateKind: "target",
+  });
   const saved = await repository.get(detail.project.id);
-  assert.equal(saved?.milestones.find((milestone) => milestone.id === current.id)?.status, "completed");
+  const completed = saved?.milestones.find((milestone) => milestone.id === current.id);
+  assert.equal(completed?.status, "completed");
+  assert.equal(completed?.title, "更新后的里程碑");
+  assert.equal(completed?.dueDate, "2026-09-01");
+  assert.equal(completed?.dueDateKind, "target");
   assert.equal(activated?.id, next.id);
   assert.equal(saved?.milestones.find((milestone) => milestone.id === next.id)?.status, "current");
   assert.equal(saved?.tasks[0].status, "next");

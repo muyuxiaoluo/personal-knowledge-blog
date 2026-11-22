@@ -1,4 +1,4 @@
-import { lazy, Suspense, useRef, useState, type FormEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import type { SqliteArticleRepository } from "../../app/data/sqlite-article-repository";
 import type { ProjectSummary } from "../../app/project-types";
 import type { StoredArticle } from "../../app/types";
@@ -8,6 +8,7 @@ import { buildNoteDraft, noteDraftFields } from "./asabaNoteDraft";
 const AiMarkdown = lazy(async () => ({ default: (await import("../AiMarkdown")).AiMarkdown }));
 
 type Props = {
+  initialNoteId: string | null;
   repository: SqliteArticleRepository;
   notes: StoredArticle[];
   projects: ProjectSummary[];
@@ -18,14 +19,14 @@ type Props = {
   onOpenProfile: () => void;
 };
 
-export default function AsabaNotesPane({ repository, notes, projects, query, onSearch, onChanged, onNotice, onOpenProfile }: Props) {
+export default function AsabaNotesPane({ initialNoteId, repository, notes, projects, query, onSearch, onChanged, onNotice, onOpenProfile }: Props) {
   const confirm = useConfirmDialog();
   const [opened, setOpened] = useState<StoredArticle | null>(null);
   const [draft, setDraft] = useState<{ original: StoredArticle | null; fields: ReturnType<typeof noteDraftFields> } | null>(null);
   const [busy, setBusy] = useState(false);
   const readRequest = useRef(0);
 
-  async function openNote(id: string) {
+  const openNote = useCallback(async (id: string) => {
     const request = ++readRequest.current;
     try {
       const note = await repository.get(id);
@@ -35,7 +36,12 @@ export default function AsabaNotesPane({ repository, notes, projects, query, onS
     } catch (error) {
       if (readRequest.current === request) onNotice(error instanceof Error ? error.message : "读取笔记失败。");
     }
-  }
+  }, [repository, onNotice]);
+
+  useEffect(() => {
+    if (initialNoteId) void openNote(initialNoteId);
+    return () => { readRequest.current += 1; };
+  }, [initialNoteId, openNote]);
 
   function edit(original: StoredArticle | null) {
     readRequest.current += 1;
