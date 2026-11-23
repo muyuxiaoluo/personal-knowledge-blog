@@ -27,6 +27,7 @@ mod backup;
 #[cfg(desktop)]
 mod companion;
 #[cfg(windows)]
+#[allow(dead_code, reason = "retained for Wave 4 on-demand capture")]
 mod companion_capture;
 #[cfg(desktop)]
 mod companion_codex;
@@ -54,7 +55,7 @@ mod finance;
 mod focus_reminders;
 #[cfg(desktop)]
 mod integrations;
-#[cfg(windows)]
+#[cfg(desktop)]
 mod ollama_runtime;
 #[cfg(desktop)]
 mod reminders;
@@ -339,10 +340,7 @@ fn quit_app(app: tauri::AppHandle) {
 
 #[cfg(desktop)]
 pub fn run() {
-    let builder = tauri::Builder::default();
-    #[cfg(windows)]
-    let builder = builder.manage(ollama_runtime::OllamaRuntime::default());
-    builder
+    tauri::Builder::default()
         .plugin(tauri_plugin_companion_secrets::init())
         .manage(deepseek::DeepSeekBridgeState::default())
         .manage(xiaomi_health::XiaomiHealthState::default())
@@ -449,7 +447,6 @@ pub fn run() {
                 developer_mode::record("app_setup_completed");
                 reminders::start_health_reminder_monitor(app.handle().clone());
                 focus_reminders::start_focus_reminder_monitor(app.handle().clone());
-                work_observer::start(app.handle().clone());
                 companion::start(app.handle().clone());
                 companion_stage::start(app.handle().clone());
                 asaba::start(app.handle().clone());
@@ -589,7 +586,6 @@ pub fn run() {
             #[cfg(windows)]
             if matches!(event, tauri::RunEvent::Exit) {
                 developer_mode::record("app_exit");
-                app.state::<ollama_runtime::OllamaRuntime>().stop();
                 companion::stop(app);
             }
             #[cfg(not(windows))]

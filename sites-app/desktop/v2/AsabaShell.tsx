@@ -50,7 +50,7 @@ export type AsabaShellProps = {
   quickLinks: QuickLink[];
   dataRevision: number;
   backingUp: boolean;
-  accountDock: ReactNode;
+  dataSafetySettings: ReactNode;
   onRepositoryChange?: () => void;
   onSaveQuickLinks: (links: QuickLink[]) => Promise<void>;
   onCreateBackup: () => void;
@@ -104,7 +104,7 @@ export function AsabaShell({
   quickLinks,
   dataRevision,
   backingUp,
-  accountDock,
+  dataSafetySettings,
   onRepositoryChange,
   onSaveQuickLinks,
   onCreateBackup,
@@ -620,7 +620,6 @@ export function AsabaShell({
               </div>
             </div>}
           </div>
-          <div className="asaba-v2-account-wrap">{accountDock}</div>
         </footer>
       </aside>
 
@@ -1029,6 +1028,7 @@ export function AsabaShell({
                       临时打开传统工作台 ↗
                     </Button>
                   </div>
+                  {dataSafetySettings}
                 </article>
               </div>
             </div>

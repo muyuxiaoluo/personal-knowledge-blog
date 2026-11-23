@@ -22,21 +22,6 @@ pub(super) struct Frame {
 }
 
 impl Frame {
-    pub fn signature(&self) -> Vec<u8> {
-        (0..16)
-            .flat_map(|y| {
-                (0..16).map(move |x| {
-                    let offset =
-                        ((self.height * y / 16 * self.width + self.width * x / 16) * 3) as usize;
-                    ((self.pixels[offset] as u16
-                        + self.pixels[offset + 1] as u16
-                        + self.pixels[offset + 2] as u16)
-                        / 3) as u8
-                })
-            })
-            .collect()
-    }
-
     pub fn png(&self) -> std::result::Result<Vec<u8>, String> {
         let mut bytes = Vec::new();
         let mut encoder = png::Encoder::new(&mut bytes, self.width, self.height);

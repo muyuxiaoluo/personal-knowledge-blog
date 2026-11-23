@@ -369,9 +369,11 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .asaba-v2-account-wrap {
-    border-radius: 14px;
-    overflow: hidden;
+  .asaba-v2-data-safety-settings {
+    display: grid;
+    gap: 8px;
+    padding-top: 10px;
+    border-top: 1px solid var(--v2-border);
   }
 
   /* Main Right Canvas */

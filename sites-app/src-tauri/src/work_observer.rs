@@ -22,8 +22,8 @@ const MODEL: &str = "qwen3.5:4b-q4_K_M";
 pub(crate) fn recap_model(app: &tauri::AppHandle) -> Option<String> {
     let state = app.state::<ObserverState>();
     initialize(app, &state).ok()?;
-    let model = state.inner.lock().ok()?.store.config.model.clone();
-    (!model.trim().is_empty()).then_some(model)
+    let inner = state.inner.lock().ok()?;
+    inner.store.recap_model()
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -41,8 +41,8 @@ impl Default for ObserverConfig {
     fn default() -> Self {
         Self {
             roots: Vec::new(),
-            screenshot: true,
-            analyze: true,
+            screenshot: false,
+            analyze: false,
             model: MODEL.into(),
             interval_seconds: 300,
             task_id: None,
@@ -82,12 +82,33 @@ pub(crate) struct Observation {
 struct Store {
     config: ObserverConfig,
     records: Vec<Observation>,
+    #[serde(default)]
+    capture_settings_reviewed: bool,
+}
+
+impl Store {
+    fn read(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        let mut store: Self = serde_json::from_slice(bytes)?;
+        // Old defaults were saved alongside real user preferences. Ask for a
+        // fresh opt-in and keep the other settings and historical records.
+        if !store.capture_settings_reviewed {
+            store.config.screenshot = false;
+            store.config.analyze = false;
+        }
+        Ok(store)
+    }
+
+    fn recap_model(&self) -> Option<String> {
+        (self.capture_settings_reviewed && self.config.analyze && !self.config.model.trim().is_empty())
+            .then(|| self.config.model.clone())
+    }
 }
 struct Inner {
     store: Store,
     loaded: bool,
     load_error: Option<String>,
     enabled: bool,
+    scheduler_running: bool,
     busy: bool,
     baseline: Option<files::Snapshot>,
     generation: u64,
@@ -104,6 +125,7 @@ impl Default for Inner {
             loaded: false,
             load_error: None,
             enabled: false,
+            scheduler_running: false,
             busy: false,
             baseline: None,
             generation: 0,
@@ -151,7 +173,7 @@ fn initialize(app: &tauri::AppHandle, state: &ObserverState) -> Result<(), Strin
     }
     let path = directory(app)?.join("records.json");
     match fs::read(&path) {
-        Ok(bytes) => match serde_json::from_slice::<Store>(&bytes) {
+        Ok(bytes) => match Store::read(&bytes) {
             Ok(store) => inner.store = store,
             Err(error) => {
                 inner.load_error = Some(format!("工作记录文件无法读取，已保留原文件：{error}"))
@@ -208,9 +230,6 @@ fn normalize_config(mut config: ObserverConfig) -> Result<ObserverConfig, String
     if config.roots.len() > 3 {
         return Err("试用版最多选择 3 个工作文件夹。".into());
     }
-    if !config.screenshot && config.roots.is_empty() {
-        return Err("请选择工作文件夹，或开启整屏截图。".into());
-    }
     if config.model.is_empty()
         || config.model.len() > 160
         || !config
@@ -243,6 +262,13 @@ fn normalize_config(mut config: ObserverConfig) -> Result<ObserverConfig, String
     Ok(config)
 }
 
+fn ensure_capture_scope(config: &ObserverConfig) -> Result<(), String> {
+    if !config.screenshot && config.roots.is_empty() {
+        return Err("请选择工作文件夹，或开启整屏截图。".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) fn work_observer_configure(
     app: tauri::AppHandle,
@@ -258,6 +284,9 @@ pub(crate) fn work_observer_configure(
         if inner.busy {
             return Err("请等当前观察保存后再修改采集范围。".into());
         }
+        if inner.enabled {
+            ensure_capture_scope(&config)?;
+        }
         if inner.store.config.roots != config.roots {
             inner.baseline = None;
             inner.session_id = uuid::Uuid::new_v4().to_string();
@@ -266,8 +295,10 @@ pub(crate) fn work_observer_configure(
             inner.session_id = uuid::Uuid::new_v4().to_string();
         }
         let previous = std::mem::replace(&mut inner.store.config, config);
+        let was_reviewed = std::mem::replace(&mut inner.store.capture_settings_reviewed, true);
         if let Err(error) = persist(&app, &inner.store) {
             inner.store.config = previous;
+            inner.store.capture_settings_reviewed = was_reviewed;
             return Err(error);
         }
         inner.generation += 1;
@@ -286,10 +317,10 @@ pub(crate) fn work_observer_set_enabled(
 ) -> Result<ObserverStatus, String> {
     main_window(&window)?;
     initialize(&app, &state)?;
-    {
+    let start_scheduler = {
         let mut inner = state.inner.lock().map_err(|_| "工作记录状态不可用")?;
-        if enabled {
-            normalize_config(inner.store.config.clone())?;
+        if enabled && !inner.enabled {
+            ensure_capture_scope(&inner.store.config)?;
             inner.session_id = uuid::Uuid::new_v4().to_string();
             inner.next_due = Instant::now();
         }
@@ -300,6 +331,14 @@ pub(crate) fn work_observer_set_enabled(
             "自动观察已暂停"
         }
         .into();
+        let start = enabled && !inner.scheduler_running;
+        if start {
+            inner.scheduler_running = true;
+        }
+        start
+    };
+    if start_scheduler {
+        start_scheduler_loop(app.clone());
     }
     announce(&app);
     snapshot(&app, &state)
@@ -359,19 +398,19 @@ pub(crate) fn work_observer_image(
     }
 }
 
-pub(crate) fn start(app: tauri::AppHandle) {
+fn start_scheduler_loop(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let state = app.state::<ObserverState>();
-            if initialize(&app, &state).is_err() {
-                continue;
-            }
-            let due = state
-                .inner
-                .lock()
-                .map(|inner| inner.enabled && !inner.busy && Instant::now() >= inner.next_due)
-                .unwrap_or(false);
+            let due = {
+                let Ok(mut inner) = state.inner.lock() else { return };
+                if !inner.enabled {
+                    inner.scheduler_running = false;
+                    return;
+                }
+                !inner.busy && Instant::now() >= inner.next_due
+            };
             if due {
                 let _ = observe(&app, &state, true).await;
             }
@@ -390,6 +429,10 @@ async fn observe(
         .map_err(|_| "已有一次观察正在进行。")?;
     let (config, generation, mut session_id, baseline, previous_hash) = {
         let mut inner = state.inner.lock().map_err(|_| "工作记录状态不可用")?;
+        if automatic && !inner.enabled {
+            return Ok(());
+        }
+        ensure_capture_scope(&inner.store.config)?;
         inner.busy = true;
         inner.status = "正在采集，稍后保存工作记录".into();
         inner.next_due = Instant::now() + Duration::from_secs(inner.store.config.interval_seconds);
@@ -488,7 +531,7 @@ async fn observe(
         {
             record.analysis_error = Some("原图超过 20 MB，已保存证据并跳过 AI 分析。".into());
         } else {
-            match analyze(app, &record, image.as_deref()).await {
+            match analyze(config.analyze, &record, image.as_deref()).await {
                 Ok(analysis) => record.analysis = Some(analysis),
                 Err(error) => record.analysis_error = Some(error),
             }
@@ -638,25 +681,18 @@ async fn collect(
 }
 
 async fn analyze(
-    _app: &tauri::AppHandle,
+    enabled: bool,
     record: &Observation,
     image: Option<&[u8]>,
 ) -> Result<ObserverAnalysis, String> {
-    #[cfg(windows)]
-    _app.state::<super::ollama_runtime::OllamaRuntime>()
-        .ensure_ready()
-        .await?;
+    use super::ollama_runtime::{self, API};
+    let client = ollama_runtime::connect(enabled, Duration::from_secs(90)).await?;
     let prepared = analysis::prepare(record);
     let mut message = json!({"role":"user","content":serde_json::to_string(&prepared.content).map_err(|error| error.to_string())?});
     if let Some(bytes) = image {
         message["images"] = json!([STANDARD.encode(bytes)]);
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(90))
-        .no_proxy()
-        .build()
-        .map_err(|error| error.to_string())?;
-    let response = client.post("http://127.0.0.1:11434/api/chat").json(&json!({
+    let response = client.post(format!("{API}/api/chat")).json(&json!({
         "model":record.model,"stream":false,"think":false,"keep_alive":"2m","format":analysis::schema(),"options":{"temperature":0,"num_ctx":8192,"num_predict":950},
         "messages":[{"role":"system","content":analysis::SYSTEM_PROMPT},message]
     })).send().await.map_err(|error| format!("本地模型暂时不可用，原始记录已保存：{error}"))?;
@@ -739,15 +775,33 @@ mod tests {
     }
     #[test]
     fn no_evidence_and_extreme_intervals_are_rejected() {
-        let mut config = ObserverConfig::default();
-        config.screenshot = false;
-        assert!(normalize_config(config).is_err());
+        assert!(ensure_capture_scope(&ObserverConfig::default()).is_err());
+        assert!(normalize_config(ObserverConfig::default()).is_ok());
         let mut config = ObserverConfig::default();
         config.interval_seconds = 1;
         assert!(normalize_config(config).is_err());
     }
     #[test]
     fn automatic_collection_is_disabled_on_restart() {
-        assert!(!Inner::default().enabled);
+        let inner = Inner::default();
+        assert!(!inner.enabled);
+        assert!(!inner.scheduler_running);
+        assert!(!inner.store.config.screenshot);
+        assert!(!inner.store.config.analyze);
+        assert!(inner.store.recap_model().is_none());
+    }
+
+    #[test]
+    fn legacy_capture_defaults_need_fresh_opt_in() {
+        let bytes = br#"{"config":{"roots":["work"],"screenshot":true,"analyze":true,"model":"local"},"records":[]}"#;
+        let mut store = Store::read(bytes).unwrap();
+        assert!(!store.config.screenshot);
+        assert!(!store.config.analyze);
+        assert_eq!(store.config.roots, ["work"]);
+        assert!(store.recap_model().is_none());
+        store.capture_settings_reviewed = true;
+        store.config.analyze = true;
+        let saved = Store::read(&serde_json::to_vec(&store).unwrap()).unwrap();
+        assert_eq!(saved.recap_model().as_deref(), Some("local"));
     }
 }

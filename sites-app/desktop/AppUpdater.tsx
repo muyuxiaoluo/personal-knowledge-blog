@@ -45,7 +45,7 @@ async function checkWithPreferredProxy() {
   }
 }
 
-export function AppUpdater() {
+export function AppUpdater({ automaticCheck = true }: { automaticCheck?: boolean }) {
   const [currentVersion, setCurrentVersion] = useState("2.0.0");
   const [phase, setPhase] = useState<UpdatePhase>("idle");
   const [available, setAvailable] = useState<AvailableUpdate | null>(null);
@@ -106,15 +106,15 @@ export function AppUpdater() {
     if (!isTauri()) return;
 
     void getVersion().then(setCurrentVersion).catch(() => undefined);
-    const timer = window.setTimeout(() => {
+    const timer = automaticCheck ? window.setTimeout(() => {
       void checkForUpdates(false);
-    }, 3_500);
+    }, 3_500) : undefined;
 
     return () => {
-      window.clearTimeout(timer);
+      if (timer !== undefined) window.clearTimeout(timer);
       if (updateRef.current) void updateRef.current.close();
     };
-  }, [checkForUpdates]);
+  }, [automaticCheck, checkForUpdates]);
 
   useEffect(() => {
     if (!dialogOpen) return;
@@ -172,21 +172,21 @@ export function AppUpdater() {
         ? `更新 v${available.version}`
         : "检查更新";
 
+  function openUpdate() {
+    if (available) {
+      setDialogOpen(true);
+    } else {
+      void checkForUpdates(true);
+    }
+  }
+
   return (
     <>
-      <button
-        className={available ? "update-entry has-update" : "update-entry"}
-        disabled={busy}
-        onClick={() => {
-          if (available) {
-            setDialogOpen(true);
-          } else {
-            void checkForUpdates(true);
-          }
-        }}
-      >
-        <i><WorkbenchIcon name="update" /></i><span>{buttonLabel}</span>
-      </button>
+      {automaticCheck ? (
+        <button className={available ? "update-entry has-update" : "update-entry"} disabled={busy} onClick={openUpdate}>
+          <i><WorkbenchIcon name="update" /></i><span>{buttonLabel}</span>
+        </button>
+      ) : <Button size="small" variant="ghost" disabled={busy} onClick={openUpdate}>{buttonLabel}</Button>}
 
       {dialogOpen &&
         createPortal(

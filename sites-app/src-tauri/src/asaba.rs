@@ -43,10 +43,6 @@ struct Observer {
     source: Option<DesktopActivity>,
     browser: Option<DesktopActivity>,
     active_window: usize,
-    sampled: Option<Instant>,
-    // The per-window cooldown applies even when focus moves away and back.
-    signatures: std::collections::HashMap<(usize, u32), (Instant, Vec<u8>, String)>,
-    revision: u64,
     focus_since: Option<(String, Instant)>,
 }
 
@@ -139,10 +135,6 @@ fn is_browser(name: &str) -> bool {
             | "360chrome.exe"
     )
 }
-fn same_window(a: &DesktopActivity, b: &DesktopActivity) -> bool {
-    a.window == b.window && a.process_id == b.process_id && a.executable == b.executable
-}
-
 #[cfg(windows)]
 fn alive(window: &DesktopActivity) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
@@ -213,13 +205,7 @@ fn status(state: &Observer) -> ObservationStatus {
     ObservationStatus {
         enabled: journal.enabled,
         source_application: source.map(|s| s.application.clone()),
-        source_shot: source.and_then(|s| {
-            let (at, _, id) = state.signatures.get(&(s.window, s.process_id))?;
-            if at.elapsed() > Duration::from_secs(300) {
-                return None;
-            }
-            journal.shots.iter().find(|shot| &shot.id == id).cloned()
-        }),
+        source_shot: None,
         browser: state.browser.as_ref().map(|s| s.application.clone()),
         games: journal.games.clone(),
         source_is_browser: source.is_some_and(|s| is_browser(&s.application)),
@@ -272,7 +258,6 @@ pub(crate) fn asaba_observation(
         "forget_browser" => state.browser = None,
         _ => return Err("无法识别这项观察设置。".into()),
     }
-    state.revision += 1;
     state.commit(&dir, next)?;
     Ok(status(&state))
 }
@@ -324,42 +309,25 @@ fn tick(app: &tauri::AppHandle) -> Result<(), String> {
         state.browser = None;
         let _ = app.emit("asaba-observation-changed", ());
     }
-    if is_external(&current) {
+    let external = is_external(&current);
+    if external {
         state.last = Some((current.clone(), Instant::now()));
     } else if !current.available || current.idle_seconds >= 180 {
         state.last = None;
     }
-    let today = date();
-    let mut next = state.journal().clone();
-    if next.day != today {
-        next.day = today.clone();
-        next.segments.clear();
-        next.shots.retain(|shot| {
-            chrono::DateTime::parse_from_rfc3339(&shot.at)
-                .is_ok_and(|t| Utc::now().timestamp() - t.timestamp() < 7 * 86400)
-        });
-        if let Ok(entries) = fs::read_dir(dir.join("shots")) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                if !next
-                    .shots
-                    .iter()
-                    .any(|shot| name == std::ffi::OsStr::new(&format!("{}.png", shot.id)))
-                {
-                    let _ = fs::remove_file(entry.path());
-                }
-            }
-        }
-        state.active_window = 0;
-        state.signatures.clear();
-        state.commit(&dir, next.clone())?;
-    }
-    if !next.enabled || !is_external(&current) {
-        if !next.enabled || !current.available || current.idle_seconds >= 90 {
+    if !state.journal().enabled || !external {
+        if !state.journal().enabled || !current.available || current.idle_seconds >= 90 {
             state.focus_since = None;
         }
         state.active_window = 0;
         return Ok(());
+    }
+    let today = date();
+    let mut next = state.journal().clone();
+    if next.day != today {
+        next.day = today;
+        next.segments.clear();
+        state.active_window = 0;
     }
     if current.idle_seconds >= 90 {
         state.focus_since = None;
@@ -401,76 +369,7 @@ fn tick(app: &tauri::AppHandle) -> Result<(), String> {
         state.commit(&dir, next)?;
     }
     state.active_window = current.window;
-    let permitted = if is_browser(&current.application) {
-        state
-            .browser
-            .as_ref()
-            .is_some_and(|window| same_window(window, &current))
-    } else {
-        state.journal().games.contains(&current.executable)
-    };
-    let key = (current.window, current.process_id);
-    if !permitted
-        || state
-            .sampled
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(20))
-        || state
-            .signatures
-            .get(&key)
-            .is_some_and(|(at, _, _)| at.elapsed() < Duration::from_secs(90))
-        || state
-            .journal()
-            .shots
-            .iter()
-            .filter(|shot| local_day(&shot.at) == today)
-            .count()
-            >= 30
-    {
-        return Ok(());
-    }
-    state.sampled = Some(Instant::now());
-    let revision = state.revision;
-    drop(state);
-    let Ok(frame) = crate::companion_capture::capture(current.window) else {
-        return Ok(());
-    };
-    let signature = frame.signature();
-    if signature.iter().all(|value| *value < 4) {
-        return Ok(());
-    }
-    let after = activity();
-    let mut state = observer.0.lock().map_err(|_| "观察暂不可用")?;
-    if state.revision != revision || !is_external(&after) || !same_window(&current, &after) {
-        return Ok(());
-    }
-    if state.signatures.get(&key).is_some_and(|(_, old, _)| {
-        old.iter()
-            .zip(&signature)
-            .filter(|(a, b)| a.abs_diff(**b) > 20)
-            .count()
-            < 20
-    }) {
-        return Ok(());
-    }
-    let shot = Shot {
-        id: Uuid::new_v4().to_string(),
-        application: current.application,
-        at: timestamp(),
-    };
-    let id = shot.id.clone();
-    let file = dir.join("shots").join(format!("{}.png", shot.id));
-    fs::create_dir_all(dir.join("shots"))
-        .and_then(|_| fs::write(&file, frame.png().map_err(std::io::Error::other)?))
-        .map_err(|e| e.to_string())?;
-    let mut next = state.journal().clone();
-    next.shots.push(shot);
-    if let Err(e) = state.commit(&dir, next) {
-        let _ = fs::remove_file(file);
-        return Err(e);
-    }
-    state
-        .signatures
-        .insert(key, (Instant::now(), signature, id));
+
     Ok(())
 }
 
@@ -495,7 +394,6 @@ pub(super) fn pause(app: &tauri::AppHandle) -> Result<(), String> {
     let mut next = state.journal().clone();
     next.enabled = false;
     state.commit(&dir, next)?;
-    state.revision += 1;
     state.active_window = 0;
     state.browser = None;
     Ok(())
@@ -801,23 +699,10 @@ pub(super) async fn local_completion(
     if model.to_ascii_lowercase().contains("cloud") {
         return None;
     }
-    #[cfg(windows)]
-    tokio::time::timeout(
-        Duration::from_secs(8),
-        app.state::<crate::ollama_runtime::OllamaRuntime>()
-            .ensure_ready(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
-        .build()
-        .ok()?;
+    use crate::ollama_runtime::{self, API};
+    let client = ollama_runtime::connect(true, timeout).await.ok()?;
     let info: serde_json::Value = client
-        .post("http://127.0.0.1:11434/api/show")
+        .post(format!("{API}/api/show"))
         .timeout(Duration::from_secs(3))
         .json(&json!({"model":model}))
         .send()
@@ -848,7 +733,7 @@ pub(super) async fn local_completion(
         {"role":"user","content":text,"images":images}
     ]});
     let value: serde_json::Value = client
-        .post("http://127.0.0.1:11434/api/chat")
+        .post(format!("{API}/api/chat"))
         .json(&body)
         .send()
         .await

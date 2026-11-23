@@ -8,7 +8,8 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { errorMessage } from "../app/data/error-message";
-import { startSyncSchedule } from "./sync-schedule";
+import { CLOUD_SYNC_ENABLED_KEY, loadCloudSyncEnabled, startDesktopSyncSchedule, startSyncSessionRestore } from "./sync-schedule";
+import { AsabaDataSafetySettings } from "./v2/AsabaDataSafetySettings";
 import { DesktopThemeProvider, loadDesktopTheme, saveDesktopTheme, type ThemeId } from "./DesktopThemes";
 import {
   loadDesktopFontPreset,
@@ -115,7 +116,6 @@ type DesktopRuntimeStartup = {
   avatarDataUrl: string;
   quickLinks: QuickLink[];
   healthReminder: HealthReminderPreferences;
-  pendingCount: number;
 };
 
 let desktopRuntimeInitialization: Promise<DesktopRuntimeStartup> | null = null;
@@ -164,11 +164,10 @@ function initializeDesktopRuntime() {
       const syncRepository = new UniversalSyncRepository(transactionalDatabase);
       await syncRepository.initialize();
       await attachmentRepository.cleanupAbandonedDrafts();
-      const [activeFocusAtStartup, preferences, healthReminder, pending] = await Promise.all([
+      const [activeFocusAtStartup, preferences, healthReminder] = await Promise.all([
         workRepository.getActiveSession(),
         preferencesRepository.getPreferences(),
         preferencesRepository.getHealthReminder(),
-        syncRepository.getStatus(),
       ]);
       const resolvedQuickLinks = preferences.quickLinks
         ?? addDefaultAiLinks(addDefaultEntertainmentLinks(readLegacyQuickLinks(localStorage)));
@@ -193,7 +192,6 @@ function initializeDesktopRuntime() {
         avatarDataUrl: preferences.avatarDataUrl,
         quickLinks: resolvedQuickLinks,
         healthReminder,
-        pendingCount: pending.pending,
       };
     })
     .catch((error) => {
@@ -232,6 +230,10 @@ export function DesktopApp() {
   const [runtime, setRuntime] = useState<DesktopRuntime | null>(null);
   const [startupError, setStartupError] = useState("");
   const [showAccount, setShowAccount] = useState(false);
+  const [cloudSyncEnabled, setCloudSyncEnabled] = useState(() => loadCloudSyncEnabled(localStorage));
+  const cloudEnabledRef = useRef(cloudSyncEnabled);
+  const [cloudTasks, setCloudTasks] = useState(0);
+  const cloudTasksRef = useRef(0);
   const [legacyMode, setLegacyMode] = useState(false);
   const [lastSyncAccount, setLastSyncAccount] = useState(() => {
     const savedUsername = localStorage.getItem("mind-garden.username");
@@ -278,7 +280,6 @@ export function DesktopApp() {
     document.documentElement.dataset.workspaceTheme = themeId;
     return () => { delete document.documentElement.dataset.workspaceTheme; };
   }, [themeId]);
-  const autoSyncTimer = useRef<number | null>(null);
   const syncInFlight = useRef(false);
   const activeCaptureRequests = useRef(new Set<string>());
 
@@ -387,7 +388,6 @@ export function DesktopApp() {
         setAvatarDataUrl(startup.avatarDataUrl);
         setQuickLinks(startup.quickLinks);
         setHealthReminder(startup.healthReminder);
-        setPendingCount(startup.pendingCount);
         setNotice({ tone: "quiet", text: "" });
         attachmentMigration ??= migrateLegacyInlineImages(
           startup.runtime.articleRepository,
@@ -483,19 +483,51 @@ export function DesktopApp() {
     if (isTauri()) void getCurrentWindow().setTitle(title).catch(() => undefined);
   }, [displayName]);
 
+  // Keep the switch on until started transfers settle, including private
+  // sync, attachment fetches and credential refresh.
+  const runCloudTask = useCallback(async <T,>(task: () => Promise<T>): Promise<T> => {
+    if (!cloudEnabledRef.current) throw new Error("云同步已停用。");
+    setCloudTasks(++cloudTasksRef.current);
+    try {
+      return await task();
+    } finally {
+      setCloudTasks(--cloudTasksRef.current);
+    }
+  }, []);
+
+  function toggleCloudSync() {
+    if (syncInFlight.current || cloudTasksRef.current) return;
+    const next = !cloudEnabledRef.current;
+    try {
+      localStorage.setItem(CLOUD_SYNC_ENABLED_KEY, String(next));
+    } catch {
+      setNotice({ tone: "warning", text: "无法保存云同步设置。" });
+      return;
+    }
+    cloudEnabledRef.current = next;
+    sessionRestoreAllowed.current = next;
+    setCloudSyncEnabled(next);
+    if (!next) {
+      setSession(null);
+      setShowAccount(false);
+      setPassword("");
+      setNotice({ tone: "quiet", text: "" });
+    }
+  }
+
   const syncClient = useMemo(
     () =>
-      runtime
+      cloudSyncEnabled && runtime
         ? new CloudSyncClient(runtime.articleRepository, serverUrl, {
           universalRepository: runtime.syncRepository,
           attachmentRepository: runtime.attachmentRepository,
         })
         : null,
-    [runtime, serverUrl],
+    [cloudSyncEnabled, runtime, serverUrl],
   );
 
   const updatePendingCount = useCallback(async () => {
-    if (!runtime) return;
+    if (!runtime || !cloudEnabledRef.current) return;
     const [status, conflicts, errors, recycle] = await Promise.all([
       runtime.syncRepository.getStatus(),
       runtime.syncRepository.listConflicts(),
@@ -510,29 +542,31 @@ export function DesktopApp() {
     return status;
   }, [runtime]);
 
-  const privateClient = useMemo(() => runtime && session ? new PrivateSyncClient(
+  const privateClient = useMemo(() => cloudSyncEnabled && runtime && session ? new PrivateSyncClient(
     runtime.privateRepository, serverUrl, session.username, async () => session.accessToken, systemSecrets,
-  ) : null, [runtime, serverUrl, session]);
+  ) : null, [cloudSyncEnabled, runtime, serverUrl, session]);
   const [privateStatus, setPrivateStatus] = useState("");
   const syncPrivate = useCallback(async () => {
-    if (!privateClient || !runtime || workbenchEditing) return;
+    if (!privateClient || !runtime || sessionRef.current !== session || !cloudEnabledRef.current || workbenchEditing) return;
     try {
-      await privateClient.sync();
+      await runCloudTask(() => privateClient.sync());
+      if (!cloudEnabledRef.current || sessionRef.current !== session) return;
       const state = await runtime.privateRepository.status();
       setPrivateStatus(state.enabled ? state.conflicts ? "私人同步有冲突" : state.pending ? "私人记录待同步" : "私人数据已同步" : "私人同步未开启");
       setRevision(value => value + 1);
     } catch (error) { setPrivateStatus(error instanceof PrivateRequestError ? error.message : "私人同步失败，可重试；普通同步不受影响。"); }
-  }, [privateClient, runtime, workbenchEditing]);
+  }, [privateClient, runCloudTask, runtime, session, workbenchEditing]);
   useEffect(() => {
+    if (!cloudSyncEnabled || !privateClient) return;
     const resume = () => { if (!document.hidden) void syncPrivate(); };
     void syncPrivate();
     window.addEventListener("online", resume); window.addEventListener("focus", resume); document.addEventListener("visibilitychange", resume);
     return () => { window.removeEventListener("online", resume); window.removeEventListener("focus", resume); document.removeEventListener("visibilitychange", resume); };
-  }, [syncPrivate, mutationRevision]);
+  }, [cloudSyncEnabled, privateClient, syncPrivate, mutationRevision]);
 
   useEffect(() => {
-    void updatePendingCount();
-  }, [updatePendingCount]);
+    if (cloudSyncEnabled) void updatePendingCount();
+  }, [cloudSyncEnabled, updatePendingCount]);
 
   const storeRefreshSession = useCallback(async (loginResult: LoginResult) => {
     if (!loginResult.refreshToken || !loginResult.refreshExpiresAt) return;
@@ -547,46 +581,43 @@ export function DesktopApp() {
   }, [serverUrl]);
 
   useEffect(() => {
-    if (!runtime || !session) {
+    if (!cloudSyncEnabled || !runtime || !session) {
       runtime?.attachmentRepository.setRemoteLoader(null);
       return;
     }
-    runtime.attachmentRepository.setRemoteLoader((manifest, original) => (
-      runtime.attachmentRepository.downloadForSync(
-        serverUrl,
-        session.accessToken,
-        manifest,
-        original,
-      ).then(() => undefined)
-    ));
+    runtime.attachmentRepository.setRemoteLoader(async (manifest, original) => {
+      if (sessionRef.current !== session) return;
+      await runCloudTask(() => runtime.attachmentRepository.downloadForSync(serverUrl, session.accessToken, manifest, original));
+    });
     return () => runtime.attachmentRepository.setRemoteLoader(null);
-  }, [runtime, serverUrl, session]);
+  }, [cloudSyncEnabled, runCloudTask, runtime, serverUrl, session]);
 
   useEffect(() => {
     if (!syncClient || session || !sessionRestoreAllowed.current || !isTauri()) return;
-    let active = true;
-    void invoke<StoredRefreshSession | null>("sync_refresh_session_load")
-      .then(async (stored) => {
-        if (!active || !sessionRestoreAllowed.current || !stored || stored.serverUrl.replace(/\/+$/, "") !== serverUrl.replace(/\/+$/, "")) return;
-        const refreshed = await syncClient.refresh(stored.refreshToken);
-        if (!active || !sessionRestoreAllowed.current) return;
-        await storeRefreshSession(refreshed);
-        if (!active || !sessionRestoreAllowed.current) return;
-        setSession(refreshed);
-        setUsername(refreshed.username);
-        setNotice({ tone: "quiet", text: "登录状态已恢复，正在同步…" });
-      })
-      .catch(async (error) => {
-        if (active && sessionRestoreAllowed.current && error instanceof CloudSyncError && error.code === "unauthorized") {
-          await invoke("sync_refresh_session_delete").catch(() => undefined);
+    return startSyncSessionRestore(cloudSyncEnabled, (isCurrent) => {
+      const canRestore = () => isCurrent() && sessionRestoreAllowed.current && cloudEnabledRef.current;
+      void runCloudTask(async () => {
+        try {
+          const stored = await invoke<StoredRefreshSession | null>("sync_refresh_session_load");
+          if (!canRestore() || !stored || stored.serverUrl.replace(/\/+$/, "") !== serverUrl.replace(/\/+$/, "")) return;
+          const refreshed = await syncClient.refresh(stored.refreshToken);
+          if (!canRestore()) return;
+          await storeRefreshSession(refreshed);
+          if (!canRestore()) return;
+          setSession(refreshed);
+          setUsername(refreshed.username);
+        } catch (error) {
+          if (canRestore() && error instanceof CloudSyncError && error.code === "unauthorized") {
+            await invoke("sync_refresh_session_delete").catch(() => undefined);
+          }
         }
-      });
-    return () => { active = false; };
-  }, [serverUrl, session, storeRefreshSession, syncClient]);
+      }).catch(() => undefined);
+    });
+  }, [cloudSyncEnabled, runCloudTask, serverUrl, session, setSession, storeRefreshSession, syncClient]);
 
   const syncNow = useCallback(
     async (showSuccess = true) => {
-      if (!syncClient || !runtime || !session || sessionRef.current !== session || syncInFlight.current) return;
+      if (!cloudEnabledRef.current || !syncClient || !runtime || !session || sessionRef.current !== session || syncInFlight.current) return;
       if (workbenchEditing) {
         if (showSuccess) {
           setNotice({ tone: "warning", text: "请先保存或退出当前编辑，再开始同步。" });
@@ -649,35 +680,18 @@ export function DesktopApp() {
   );
 
   useEffect(() => {
-    if (!session || !mutationRevision || workbenchEditing) return;
-    if (autoSyncTimer.current) window.clearTimeout(autoSyncTimer.current);
-    autoSyncTimer.current = window.setTimeout(() => {
-      void syncNow(false);
-    }, 1200);
-    return () => {
-      if (autoSyncTimer.current) window.clearTimeout(autoSyncTimer.current);
-    };
-  }, [mutationRevision, session, syncNow, workbenchEditing]);
+    if (!cloudSyncEnabled || !session || !mutationRevision || workbenchEditing) return;
+    const timer = window.setTimeout(() => { void syncNow(false); }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [cloudSyncEnabled, mutationRevision, session, syncNow, workbenchEditing]);
 
-  useEffect(() => {
-    if (!session) return;
-    void syncNow(false);
-    const stopSchedule = startSyncSchedule(() => syncNow(false),
-      () => 5 * 60_000 + Math.round((Math.random() - 0.5) * 60_000));
-    const resume = () => void syncNow(false);
-    window.addEventListener("online", resume);
-    window.addEventListener("focus", resume);
-    return () => {
-      stopSchedule();
-      window.removeEventListener("online", resume);
-      window.removeEventListener("focus", resume);
-    };
-  }, [session, syncNow]);
+  useEffect(() => startDesktopSyncSchedule(cloudSyncEnabled && !!session, () => syncNow(false), window),
+    [cloudSyncEnabled, session, syncNow]);
 
   async function login(event: React.FormEvent) {
     event.preventDefault();
-    if (!syncClient || !username.trim() || !password) return;
-    if (syncInFlight.current) return;
+    if (!cloudEnabledRef.current || !syncClient || !username.trim() || !password) return;
+    if (syncInFlight.current || cloudTasksRef.current) return;
     if (workbenchEditing) {
       setNotice({ tone: "warning", text: "请先保存或退出当前编辑，再登录同步。" });
       setShowAccount(false);
@@ -733,17 +747,20 @@ export function DesktopApp() {
   }
 
   async function logout() {
-    sessionRestoreAllowed.current = false;
-    const refreshToken = session?.refreshToken;
-    setSession(null);
-    setShowAccount(false);
-    if (refreshToken) await syncClient?.logout(refreshToken).catch(() => undefined);
-    await invoke("sync_refresh_session_delete").catch(() => undefined);
-    setNotice({ tone: "quiet", text: "已退出同步，本地内容仍可正常使用。" });
+    if (!cloudEnabledRef.current || syncInFlight.current) return;
+    await runCloudTask(async () => {
+      sessionRestoreAllowed.current = false;
+      const refreshToken = session?.refreshToken;
+      setSession(null);
+      setShowAccount(false);
+      if (refreshToken) await syncClient?.logout(refreshToken).catch(() => undefined);
+      await invoke("sync_refresh_session_delete").catch(() => undefined);
+      setNotice({ tone: "quiet", text: "已退出同步，本地内容仍可正常使用。" });
+    });
   }
 
   async function changePassword(currentPassword: string, newPassword: string) {
-    if (!session || !syncClient || syncInFlight.current) throw new Error("请等待当前同步完成后再修改密码。");
+    if (!cloudEnabledRef.current || !session || !syncClient || syncInFlight.current) throw new Error("请等待当前同步完成后再修改密码。");
     syncInFlight.current = true;
     setSyncing(true);
     try {
@@ -915,6 +932,7 @@ export function DesktopApp() {
         onEditingStateChange={setWorkbenchEditing}
         accountDock={
           <AccountDock
+            cloudSyncEnabled={cloudSyncEnabled}
             session={session}
             pendingCount={pendingCount}
             syncing={syncing}
@@ -940,14 +958,11 @@ export function DesktopApp() {
             quickLinks={quickLinks}
             dataRevision={revision}
             backingUp={backingUp}
-            accountDock={
-              <AccountDock
-                session={session}
-                pendingCount={pendingCount}
-                syncing={syncing}
-                onSync={() => void syncNow()}
-                onAccount={() => setShowAccount(true)}
-              />
+            dataSafetySettings={
+              <AsabaDataSafetySettings enabled={cloudSyncEnabled} connected={!!session}
+                busy={syncing || cloudTasks > 0} pendingCount={pendingCount} onToggle={toggleCloudSync}
+                onAccount={() => setShowAccount(true)} onSync={() => void syncNow()}
+                updateEntry={<Suspense fallback={null}><AppUpdater automaticCheck={false} /></Suspense>} />
             }
             onRepositoryChange={() => {
               void updatePendingCount();
@@ -965,7 +980,7 @@ export function DesktopApp() {
       </DesktopThemeProvider>
       </Suspense>
 
-      {showAccount && (
+      {cloudSyncEnabled && showAccount && (
         <div className="account-backdrop" role="presentation">
           <section
             className="account-dialog"
@@ -1077,7 +1092,7 @@ export function DesktopApp() {
                 </details>
                 <Button variant="primary"
                   className="account-submit"
-                  disabled={syncing || !password}
+                  disabled={syncing || cloudTasks > 0 || !password}
                   type="submit"
                 >
                   {syncing ? "正在连接…" : "登录并同步"}
@@ -1150,12 +1165,14 @@ function syncErrorSummary(item: SyncItemError) {
 }
 
 function AccountDock({
+  cloudSyncEnabled,
   session,
   pendingCount,
   syncing,
   onSync,
   onAccount,
 }: {
+  cloudSyncEnabled: boolean;
   session: LoginResult | null;
   pendingCount: number;
   syncing: boolean;
@@ -1198,7 +1215,7 @@ function AccountDock({
         <header><span>账户与更新</span><strong>{session ? session.username : "仅保存在本机"}</strong></header>
         <nav>
           {session && <button disabled={syncing} onClick={onSync}><i>↻</i><span><strong>{syncing ? "正在同步" : "立即同步"}</strong><small>{pendingCount ? `${pendingCount} 条本地变更` : "当前没有待同步变更"}</small></span></button>}
-          <button onClick={() => { setOpen(false); onAccount(); }}><i>◉</i><span><strong>{session ? "账户设置" : "登录与账户"}</strong><small>{session ? "修改密码与管理同步服务器" : "登录、找回账户与修改密码"}</small></span></button>
+          {cloudSyncEnabled && <button onClick={() => { setOpen(false); onAccount(); }}><i>◉</i><span><strong>{session ? "账户设置" : "登录与账户"}</strong><small>{session ? "修改密码与管理同步服务器" : "登录、找回账户与修改密码"}</small></span></button>}
           <div className="account-update-entry"><Suspense fallback={<span>正在加载更新入口…</span>}><AppUpdater /></Suspense></div>
         </nav>
       </section>}
