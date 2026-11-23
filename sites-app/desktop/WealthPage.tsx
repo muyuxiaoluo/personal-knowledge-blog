@@ -1,7 +1,6 @@
 import "./wealth-entry.css";
 import { FinanceCaptureInbox } from "../app/FinanceCaptureInbox";
-import { financeNeedsConfirmation } from "../app/finance-consumption";
-import { financeQuickRole, isManualFinanceTransaction } from "../app/finance-classification";
+import { isManualFinanceTransaction } from "../app/finance-classification";
 import { FinanceSpendingFields } from "./FinanceSpendingFields";
 import { DeleteFinanceTransactionDialog } from "./DeleteFinanceTransactionDialog";
 import { WealthCalendar } from "./WealthCalendar";
@@ -42,23 +41,16 @@ import { Button, SelectMenu } from "./DesktopControls";
 import { desktopApi, openInternalUrl } from "./integrationApi";
 import { ThemeSticker } from "./DesktopThemes";
 
-type WealthView = "overview" | "review" | "calendar" | "transactions" | "budget" | "report";
+import { FinanceTransactionsView } from "./FinanceTransactionsView";
+import { FinanceConvertDialog } from "./FinanceConvertDialog";
+import { FinancePlanningOverview } from "./FinancePlanningOverview";
+import { FinanceSettlementsPanel } from "./FinanceSettlementsPanel";
+import { FinanceSubscriptionsPanel } from "./FinanceSubscriptionsPanel";
+import { FinanceWeeklyReview } from "./FinanceWeeklyReview";
+import { sourceLabels, transactionKindLabels } from "./finance-planning-controls";
+import type { Settlement, Subscription } from "../app/finance-planning";
 
-const transactionKindLabels: Record<FinanceTransaction["kind"], string> = {
-  expense: "支出",
-  income: "收入",
-  transfer: "资金往来",
-  refund: "退款",
-  repayment: "还款",
-  adjustment: "调整",
-};
-
-const sourceLabels: Record<FinanceSource, string> = {
-  alipay: "支付宝",
-  wechat: "微信",
-  cash: "现金",
-  custom: "银行卡 / 其他",
-};
+type WealthView = "overview" | "weekly" | "planning" | "review" | "calendar" | "transactions" | "budget" | "report";
 
 const financeSourceOptions = Object.entries(sourceLabels).map(([value, label]) => ({ value, label }));
 const financeKindOptions = Object.entries(transactionKindLabels).map(([value, label]) => ({ value, label: value === "transfer" ? "资金往来（借还款 / 转账，不计消费）" : label }));
@@ -91,6 +83,10 @@ export function WealthPage({ repository, projects, today, onNotice, quickCapture
   const [settings, setSettings] = useState<FinanceSettings>(() => structuredClone(emptyFinanceSettings));
   const [budget, setBudget] = useState<FinanceBudget>(() => emptyFinanceBudget(today.slice(0, 7)));
   const [transactions, setTransactions] = useState<FinanceTransaction[]>([]);
+  const [settlements, setSettlements] = useState<Settlement[]>([]);
+  const [subscriptions, setSubscriptions] = useState<Subscription[]>([]);
+  const [revision, setRevision] = useState(0);
+  const [conversion, setConversion] = useState<FinanceTransaction | null>(null);
   const [calendarExpenses, setCalendarExpenses] = useState<FinanceTransaction[]>([]);
   const [batches, setBatches] = useState<FinanceImportBatch[]>([]);
   const [summary, setSummary] = useState<FinanceMonthlySummary | null>(null);
@@ -137,7 +133,7 @@ export function WealthPage({ repository, projects, today, onNotice, quickCapture
     const requestedMonth = month;
     setLoading(true);
     try {
-      const [nextSettings, nextBudget, nextTransactions, nextBatches, nextSummary, nextReport, keyAvailable, nextCalendarExpenses, nextMatchedIds] = await Promise.all([
+      const [nextSettings, nextBudget, nextTransactions, nextBatches, nextSummary, nextReport, keyAvailable, nextCalendarExpenses, nextMatchedIds, pending, recurring] = await Promise.all([
         repository.getSettings(),
         repository.getBudget(requestedMonth),
         repository.listTransactions(requestedMonth, 50_000),
@@ -147,11 +143,16 @@ export function WealthPage({ repository, projects, today, onNotice, quickCapture
         desktopApi.secrets.status("deepseek_api_key").catch(() => false),
         repository.listCalendarExpenses(requestedMonth),
         repository.matchedCaptureIds(),
+        repository.planning.listSettlements(),
+        repository.planning.listSubscriptions(),
       ]);
       if (monthRef.current !== requestedMonth) return;
       setSettings(nextSettings);
       setBudget(nextBudget);
       setTransactions(nextTransactions);
+      setSettlements(pending);
+      setSubscriptions(recurring);
+      setRevision((value) => value + 1);
       setCalendarExpenses(nextCalendarExpenses);
       setMatchedCaptureIds(nextMatchedIds);
       setBatches(nextBatches);
@@ -260,7 +261,7 @@ export function WealthPage({ repository, projects, today, onNotice, quickCapture
       onNotice(`已导入 ${batch.statistics.importable || preview.records.filter((record) => record.selected).length} 笔流水`);
       setPreview(null);
       setImportSource(null);
-      setView("review");
+      setView("weekly");
       const importMonth = batch.periodEnd.slice(0, 7);
       if (/^\d{4}-\d{2}$/.test(importMonth) && importMonth !== monthRef.current) selectMonth(importMonth);
       else await refresh();
@@ -280,6 +281,22 @@ export function WealthPage({ repository, projects, today, onNotice, quickCapture
     } catch (error) {
       onNotice(errorMessage(error, "撤销导入失败"));
     }
+  }
+
+  function classify(transaction: FinanceTransaction) {
+    if (transaction.status === "通知待补全") return setCaptureFocus(transaction.id.slice("finance-capture-".length));
+    setClassification({
+      transaction,
+      kind: transaction.kind,
+      direction: transaction.direction,
+      relatedTransactionId: transaction.relatedTransactionId ?? "",
+      category: transaction.category,
+      budgetRole: transaction.budgetRole,
+      remember: false,
+      projectId: transaction.projectId ?? "",
+      lifeDomain: transaction.lifeDomain ?? "",
+      valueRating: transaction.valueRating ?? "",
+    });
   }
 
   async function saveClassification() {
@@ -366,12 +383,20 @@ export function WealthPage({ repository, projects, today, onNotice, quickCapture
       <nav className="wealth-tabs" aria-label="财富视图">
         {([[
           "overview", "总览",
-        ], ["review", "月度整理"], ["calendar", "消费日历"], ["transactions", "流水"], ["budget", "预算"], ["report", "AI 月报"]] as Array<[WealthView, string]>).map(([id, label]) => (
+        ], ["weekly", "最近 7 天"], ["review", "按月整理"], ["planning", "挂账与订阅"], ["calendar", "消费日历"], ["transactions", "流水"], ["budget", "预算"], ["report", "AI 月报"]] as Array<[WealthView, string]>).map(([id, label]) => (
           <button className={view === id ? "active" : ""} key={id} onClick={() => setView(id)}>{label}</button>
         ))}
       </nav>
 
-      {view === "overview" && <section className="wealth-panel wealth-monthly-launcher"><div><strong>每月整理一次</strong><p className="wealth-muted">导入上月账单，集中确认新商户。银行卡的小额支出可在总结时补记。</p></div><Button variant="secondary" onClick={() => setView("review")}>开始月度整理</Button></section>}
+      {view === "overview" && <FinancePlanningOverview settlements={settlements} subscriptions={subscriptions} today={today}
+        onReview={() => setView("weekly")} onPlanning={() => setView("planning")} />}
+      {view === "weekly" && <FinanceWeeklyReview repository={repository} today={today} revision={revision}
+        onClassify={classify} onChanged={refresh} onNotice={onNotice} />}
+      {view === "planning" && <div className="wealth-planning-grid">
+        <FinanceSettlementsPanel repository={repository.planning} settlements={settlements} today={today} onChanged={refresh} onNotice={onNotice} />
+        <FinanceSubscriptionsPanel repository={repository.planning} subscriptions={subscriptions} today={today} onChanged={refresh} onNotice={onNotice} />
+      </div>}
+      {conversion && <FinanceConvertDialog item={conversion} repository={repository.planning} onClose={() => setConversion(null)} onChanged={refresh} onNotice={onNotice} />}
 
       <details className="wealth-optional-captures" open={captureFocus ? true : undefined}><summary>通知记录（可选）</summary><FinanceCaptureInbox repository={repository.captures} focusId={captureFocus} hiddenIds={matchedCaptureIds} onChanged={refresh} /></details>
 
@@ -382,18 +407,9 @@ export function WealthPage({ repository, projects, today, onNotice, quickCapture
         <OverviewView summary={summary} budget={budget} transactions={transactions} batches={batches} onImport={setImportSource} onRollback={rollbackBatch} />
       )}
       {dataReady && view === "transactions" && (
-        <TransactionsView key={month} transactions={transactions} consumption={calendarExpenses} onImport={setImportSource} onManual={() => setManualOpen(true)} onDelete={setDeleting} onClassify={(transaction) => transaction.status === "通知待补全" ? setCaptureFocus(transaction.id.slice("finance-capture-".length)) : setClassification({
-          transaction,
-          kind: transaction.kind,
-          direction: transaction.direction,
-          relatedTransactionId: transaction.relatedTransactionId ?? "",
-          category: transaction.category,
-          budgetRole: transaction.budgetRole,
-          remember: false,
-          projectId: transaction.projectId ?? "",
-          lifeDomain: transaction.lifeDomain ?? "",
-          valueRating: transaction.valueRating ?? "",
-        })} />
+        <FinanceTransactionsView key={month} transactions={transactions} consumption={calendarExpenses} onImport={setImportSource}
+          linked={new Set(settlements.flatMap((item) => item.sourceTransactionId ? [item.sourceTransactionId] : []))}
+          onManual={() => setManualOpen(true)} onDelete={setDeleting} onClassify={classify} onConvert={setConversion} />
       )}
       {dataReady && summary && view === "budget" && (
         <BudgetView repository={repository} month={month} settings={settings} budget={budget} summary={summary} onSaved={async () => { onNotice("收入基线和本月预算已保存"); await refresh(); }} onNotice={onNotice} />
@@ -485,43 +501,6 @@ function OverviewView({ summary, budget, transactions, batches, onImport, onRoll
   </div>;
 }
 
-function TransactionsView({ transactions, consumption, onImport, onManual, onClassify, onDelete }: {
-  transactions: FinanceTransaction[];
-  consumption: FinanceTransaction[];
-  onImport: (source: FinanceImportSource) => void;
-  onManual: () => void;
-  onClassify: (transaction: FinanceTransaction) => void;
-  onDelete: (transaction: FinanceTransaction) => void;
-}) {
-  const [filter, setFilter] = useState<"all" | "expense" | "pending" | "manual">("all");
-  const netAmounts = new Map(consumption.map(transaction => [transaction.id, transaction.amountCents]));
-  const pending = transactions.filter(transaction => financeNeedsConfirmation(transaction) && (netAmounts.get(transaction.id) ?? 0) > 0);
-  const shown = filter === "pending" ? pending : filter === "expense" ? transactions.filter(transaction => (netAmounts.get(transaction.id) ?? 0) > 0) : filter === "manual" ? transactions.filter(isManualFinanceTransaction) : transactions;
-  return <div className="wealth-content"><section className="wealth-panel wealth-table-panel">
-    <header><div><span>标准化流水</span><h2>{transactions.length ? `${shown.length} 笔` : "这个月还没有流水"}</h2></div>
-      <div className="wealth-transaction-filters" aria-label="流水筛选">
-        <Button variant={filter === "all" ? "primary" : "secondary"} aria-pressed={filter === "all"} onClick={() => setFilter("all")}>全部流水</Button>
-        <Button variant={filter === "expense" ? "primary" : "secondary"} aria-pressed={filter === "expense"} onClick={() => setFilter("expense")}>实际消费</Button>
-        <Button variant={filter === "manual" ? "primary" : "secondary"} aria-pressed={filter === "manual"} onClick={() => setFilter("manual")}>手工补记</Button>
-        <Button variant={filter === "pending" ? "primary" : "secondary"} aria-pressed={filter === "pending"} onClick={() => setFilter("pending")}>待确认 {pending.length}</Button>
-      </div>
-    </header>
-    {transactions.length > 0 && <p className="wealth-muted wealth-table-note">借还款可点“调整”设为“资金往来”。实际消费按关联退款抵扣后的金额展示。</p>}
-    {shown.length ? <div className="wealth-table-wrap"><table><thead><tr><th>时间</th><th>说明</th><th>类型</th><th>分类</th><th>消费性质</th><th>金额</th><th>操作</th></tr></thead><tbody>{shown.map(transaction => {
-      const netAmount = netAmounts.get(transaction.id) ?? 0;
-      const needsConfirmation = financeNeedsConfirmation(transaction) && netAmount > 0;
-      const refunded = transaction.kind === "expense" ? transaction.amountCents - netAmount : 0;
-      return <tr key={transaction.id}>
-        <td>{formatDateTime(transaction.occurredAt)}</td>
-        <td><strong>{transaction.merchant || transaction.description || "未命名流水"}</strong><small>{sourceLabels[transaction.source]}{isManualFinanceTransaction(transaction) ? " · 手工补记" : ""}{transaction.projectId ? " · 已关联项目" : ""}{transaction.relatedTransactionId ? " · 已关联原付款" : ""}</small></td>
-        <td>{transactionKindLabels[transaction.kind]}</td><td>{FINANCE_CATEGORY_LABELS[transaction.category]}{needsConfirmation && <small>待分类</small>}</td>
-        <td><span className="confirmed-role">{transaction.kind === "expense" ? netAmount === 0 ? "已全额退回" : financeQuickRole(transaction.budgetRole).label : "不计消费"}</span></td>
-        <td className={`money-cell ${transaction.direction === "in" ? "income" : ""}`}>{transaction.direction === "in" ? "+" : transaction.direction === "out" ? "−" : ""}{money(filter === "expense" ? netAmount : transaction.amountCents)}{refunded > 0 && <small>{filter === "expense" ? `原付 ${money(transaction.amountCents)} · 已退 ${money(refunded)}` : `已退 ${money(refunded)} · 实际 ${money(netAmount)}`}</small>}</td>
-        <td><div className="wealth-row-actions"><Button variant="secondary" type="button" onClick={() => onClassify(transaction)}>{needsConfirmation ? "确认" : "调整"}</Button>{isManualFinanceTransaction(transaction) && <Button variant="danger" size="small" aria-label={`删除补记：${transaction.merchant || transaction.description}`} onClick={() => onDelete(transaction)}>删除</Button>}</div></td>
-      </tr>;
-    })}</tbody></table></div> : <div className="wealth-table-empty"><p className="wealth-muted">{transactions.length ? filter === "manual" ? "这个月还没有手工补记的账单。" : filter === "pending" ? "当前没有待确认的消费。退款和资金往来可在全部流水中调整。" : "当前没有实际消费，资金往来和已全额退回的付款已排除。" : "可以导入支付宝或微信账单；银行卡等低频消费直接补记即可。"}</p>{!transactions.length && <div><Button variant="secondary" onClick={() => onImport("alipay")}>导入支付宝</Button><Button variant="secondary" onClick={() => onImport("wechat")}>导入微信</Button><Button variant="primary" onClick={onManual}>补记银行卡 / 其他</Button></div>}</div>}
-  </section></div>;
-}
 function BudgetView({ repository, month, settings, budget, summary, onSaved, onNotice }: {
   repository: FinanceRepository;
   month: string;

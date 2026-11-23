@@ -5,6 +5,7 @@ import { FinanceRepository } from "../app/data/finance-repository";
 import { buildFinanceInsightSnapshot, countFinanceImportRecords } from "../app/finance-analysis";
 import { buildFinanceCalendar } from "../app/finance-calendar";
 import { emptyFinanceBudget } from "../app/finance-types";
+import { advanceBillingDate, isSettlementOverdue, quickFinanceReview, subscriptionDue, summarizeSubscriptions, type SettlementInput, type SubscriptionInput } from "../app/finance-planning";
 import { groupFinanceReview } from "../app/finance-classification";
 import { financeNeedsConfirmation } from "../app/finance-consumption";
 import { emptyFinanceSettings, type FinanceImportPreview, type FinanceImportRecord } from "../app/finance-types";
@@ -59,6 +60,109 @@ function preview(records = [importRecord()]): FinanceImportPreview {
     alreadyImported: false,
   };
 }
+
+const deposit: SettlementInput = {
+  kind: "deposit", title: "租房押金", amountCents: 20_000, counterparty: "",
+  occurredAt: "2026-08-01", expectedReturnDate: "", note: "",
+};
+
+test("converts imported expenses, removes them from actual consumption, and rolls back failed or duplicate conversions", async t => {
+  const db = new DatabaseSync(":memory:"); t.after(() => db.close());
+  const repository = new FinanceRepository(new NodeSqliteAdapter(db));
+  const batch = await repository.confirmImport(preview());
+  const [expense] = await repository.listTransactions("2026-08");
+  const originalColumns = db.prepare("PRAGMA table_info(finance_transactions)").all();
+  assert.equal((await repository.monthlySummary("2026-08")).ordinaryExpenseCents, expense.amountCents);
+  db.exec("CREATE TRIGGER test_fail_settlement BEFORE INSERT ON finance_pending_settlements BEGIN SELECT RAISE(ABORT,'settlement failure'); END");
+  await assert.rejects(repository.planning.convertTransaction(expense, "advance"), /settlement failure/);
+  assert.equal((await repository.listTransactions())[0].kind, "expense");
+  assert.deepEqual(await repository.planning.listSettlements(), []);
+  db.exec("DROP TRIGGER test_fail_settlement");
+  await repository.planning.convertTransaction(expense, "deposit");
+  const [linked] = await repository.planning.listSettlements();
+  assert.equal(linked.sourceTransactionId, expense.id);
+  assert.equal((await repository.listTransactions())[0].kind, "transfer");
+  assert.equal((await repository.monthlySummary("2026-08")).ordinaryExpenseCents, 0);
+  assert.deepEqual(await repository.listCalendarExpenses("2026-08"), []);
+  await assert.rejects(repository.planning.convertTransaction(expense, "advance"));
+  await assert.rejects(repository.rollbackBatch(batch.id), /该批次含挂账/);
+  await repository.planning.undoConversion(linked);
+  assert.equal((await repository.monthlySummary("2026-08")).ordinaryExpenseCents, expense.amountCents);
+  assert.deepEqual(await repository.planning.listSettlements(), []);
+  assert.deepEqual(db.prepare("PRAGMA table_info(finance_transactions)").all(), originalColumns);
+});
+
+test("settles deposits partly and fully, prevents double-use of incoming transactions, and tracks overdue amounts", async t => {
+  const db = new DatabaseSync(":memory:"); t.after(() => db.close());
+  const repository = new FinanceRepository(new NodeSqliteAdapter(db));
+  await repository.confirmImport(preview([importRecord({ kind: "income", direction: "in", amountCents: 6000 })]));
+  const [receipt] = await repository.listTransactions();
+  const id = await repository.planning.createSettlement(deposit);
+  const read = async () => (await repository.planning.listSettlements()).find(item => item.id === id)!;
+  const original = await read();
+  assert.equal(isSettlementOverdue(original, "2026-08-31"), false);
+  assert.equal(isSettlementOverdue(original, "2026-09-01"), true);
+  await repository.planning.updateSettlementReminder(original, "2026-09-03");
+  assert.equal(isSettlementOverdue(await read(), "2026-09-03"), false);
+  assert.equal(isSettlementOverdue(await read(), "2026-09-04"), true);
+  await repository.planning.settle(await read(), 6000, receipt.id);
+  await assert.rejects(repository.planning.settle(original, 2000));
+  const partial = await read();
+  assert.equal(partial.settledCents, 6000);
+  assert.equal(partial.settledTransactionId, receipt.id);
+  assert.equal(partial.status, "open");
+  assert.equal((await repository.listTransactions())[0].kind, "transfer");
+  await assert.rejects(repository.planning.settle(partial, 6000, receipt.id));
+  await repository.planning.settle(partial, 14_000);
+  const closed = await read();
+  assert.equal(closed.status, "settled");
+  assert.equal(closed.settledCents, deposit.amountCents);
+  assert.equal(isSettlementOverdue(closed, "2027-01-01"), false);
+});
+
+test("subscription totals are calculated once in cents and renewals preserve the billing day", async t => {
+  const db = new DatabaseSync(":memory:"); t.after(() => db.close());
+  const repository = new FinanceRepository(new NodeSqliteAdapter(db));
+  const base: SubscriptionInput = { name: "云空间", amountCents: 1299, billingCycle: "monthly", nextBillingDate: "2028-01-31",
+    paymentChannel: "", category: "digital", remindDaysBefore: 3, note: "" };
+  const id = await repository.planning.saveSubscription(base);
+  await repository.planning.saveSubscription({ ...base, name: "VPS", billingCycle: "yearly", amountCents: 12001, nextBillingDate: "2028-05-01" });
+  await repository.planning.saveSubscription({ ...base, name: "季付测试", billingCycle: "quarterly", amountCents: 599, nextBillingDate: "2028-04-30" });
+  const read = async () => (await repository.planning.listSubscriptions()).find(item => item.id === id)!;
+  assert.deepEqual(summarizeSubscriptions(await repository.planning.listSubscriptions()), { activeCount: 3, yearlyCents: 29985, monthlyCents: 2499 });
+  assert.equal(subscriptionDue(await read(), "2028-01-27"), false);
+  assert.equal(subscriptionDue(await read(), "2028-01-28"), true);
+  assert.equal(subscriptionDue(await read(), "2028-02-03"), true);
+  const january = await read();
+  await repository.planning.renewSubscription(january);
+  await assert.rejects(repository.planning.renewSubscription(january));
+  assert.equal((await read()).nextBillingDate, "2028-02-29");
+  await repository.planning.renewSubscription(await read());
+  assert.equal((await read()).nextBillingDate, "2028-03-31");
+  await repository.planning.toggleSubscription(await read());
+  assert.equal(subscriptionDue(await read(), "2028-04-01"), false);
+  assert.equal(summarizeSubscriptions(await repository.planning.listSubscriptions()).activeCount, 2);
+  assert.equal(advanceBillingDate("2027-01-31", "monthly"), "2027-02-28");
+  assert.equal(advanceBillingDate("2027-01-31", "quarterly"), "2027-04-30");
+  assert.equal(advanceBillingDate("2028-02-29", "yearly"), "2029-02-28");
+});
+
+test("weekly review crosses months and prioritizes large, unconfirmed, and personal transactions", async t => {
+  const db = new DatabaseSync(":memory:"); t.after(() => db.close());
+  const repository = new FinanceRepository(new NodeSqliteAdapter(db));
+  await repository.confirmImport(preview([
+    importRecord({ externalTransactionId:"large", occurredAt:"2026-08-30T00:00:00", amountCents:10000 }),
+    importRecord({ externalTransactionId:"small", occurredAt:"2026-09-02T08:00:00" }),
+    importRecord({ externalTransactionId:"outside", occurredAt:"2026-08-27T23:59:59" }),
+    importRecord({ externalTransactionId:"future", occurredAt:"2026-09-04T00:00:00" }),
+    importRecord({ externalTransactionId:"transfer", occurredAt:"2026-09-02T08:00:00", kind:"transfer", direction:"out" }),
+  ]));
+  const saved = await repository.listWeeklyReview("2026-09-03");
+  const queued = quickFinanceReview(saved.transactions, "2026-09-03", new Set(), saved.knownMerchants);
+  assert.deepEqual(queued.map(({ transaction }) => transaction.externalTransactionId), ["large", "small", "transfer"]);
+  assert.ok(queued[0].reasons.includes("大额支出"));
+  assert.ok(queued[2].reasons.includes("个人转账"));
+});
 
 test("monthly groups confirm selected bills atomically, retain optional judgments and learn category alone", async t => {
   const database = new DatabaseSync(":memory:"); t.after(() => database.close());

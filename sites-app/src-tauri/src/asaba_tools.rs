@@ -531,6 +531,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         function("search_notes", "按关键词检索本地笔记与文章。", json!({"query":string}), &["query"]),
         function("read_window_timeline", "读取今日前台应用停留时长与近期窗口标题。窗口标题只能说明前台显示过什么，不能证明用户做过什么。", json!({}), &[]),
         function("search_project_history", "按关键词检索项目的历史决定、进展日志、已确认成果、观察记录和提案评估。可选 projectId。", json!({"query":string,"projectId":string}), &["query"]),
+        function("read_finance_reminders", "读取本地订阅汇总、七天扣费提醒和待结清挂账。仅在用户询问这些财务事项时使用。金额单位为分。", json!({}), &[]),
         function("read_ambient_sensors", "只读天气、近七天健康、今日专注及 AI 资讯缓存。", json!({}), &[]),
         function("web_search", "搜索公开网页。使用公开关键词，避免向搜索服务提交私人档案、笔记或文件内容。", json!({"query":string}), &["query"]),
         function("read_local_file", "读取本轮明确附带文件的正文。使用附件 ID。", json!({"attachmentId":string}), &["attachmentId"]),
@@ -555,6 +556,7 @@ pub(super) fn activity(name: &str) -> &'static str {
         "search_notes" => "检索本地笔记",
         "read_window_timeline" => "读取窗口时间轴",
         "search_project_history" => "检索项目历史",
+        "read_finance_reminders" => "读取订阅与挂账提醒",
         "read_ambient_sensors" => "读取本地传感器",
         "web_search" => "检索公开资料",
         "read_local_file" => "读取附件",
@@ -622,6 +624,11 @@ impl Tools<'_> {
                 let id = args.project_id.map(|value| checked(value, 300)).transpose()?;
                 let mut db = acquire(self.app).await?;
                 search_project_history(&mut db, &query, id.as_deref()).await?
+            }
+            "read_finance_reminders" => {
+                let _: Empty = decode(value)?;
+                let mut db = acquire(self.app).await?;
+                read_finance_reminders(&mut db, &Local::now().format("%Y-%m-%d").to_string()).await?
             }
             "read_ambient_sensors" => {
                 let _: Empty = decode(value)?;
@@ -972,6 +979,58 @@ async fn search_project_history(db: &mut SqliteConnection, query: &str, project_
     }
     entries.sort_unstable_by(|a,b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     Ok(json!({"entries":entries.into_iter().take(10).map(|(_,_,entry)|entry).collect::<Vec<_>>() }))
+}
+
+async fn finance_rows(db: &mut SqliteConnection, sql: &str, today: &str) -> Result<Vec<Value>, String> {
+    Ok(sqlx::query_scalar::<_, String>(sql)
+        .bind(today).fetch_all(db).await.map_err(db_error)?
+        .into_iter().map(parse_json).collect())
+}
+
+async fn read_finance_reminders(db: &mut SqliteConnection, today: &str) -> Result<Value, String> {
+    let has_subscriptions = has_table(&mut *db, "finance_subscriptions").await?;
+    let has_settlements = has_table(&mut *db, "finance_pending_settlements").await?;
+    let (active, yearly, upcoming, past_due) = if has_subscriptions {
+        let (active, yearly): (i64, i64) = sqlx::query_as(
+            "SELECT count(*), coalesce(sum(amount_cents * CASE billing_cycle
+                WHEN 'monthly' THEN 12 WHEN 'quarterly' THEN 4 ELSE 1 END), 0)
+             FROM finance_subscriptions WHERE active=1"
+        ).fetch_one(&mut *db).await.map_err(db_error)?;
+        let subscription_rows = "SELECT json_object('name',substr(name,1,120),'amountCents',amount_cents,
+                'billingCycle',billing_cycle,'nextBillingDate',next_billing_date)
+             FROM finance_subscriptions WHERE active=1";
+        let upcoming = finance_rows(&mut *db, &format!(
+            "{subscription_rows} AND next_billing_date BETWEEN ?1 AND date(?1,'+7 days')
+             ORDER BY next_billing_date,id LIMIT 10"), today).await?;
+        let past_due = finance_rows(&mut *db, &format!(
+            "{subscription_rows} AND next_billing_date<?1 ORDER BY next_billing_date,id LIMIT 10"),
+            today).await?;
+        (active, yearly, upcoming, past_due)
+    } else { (0, 0, Vec::new(), Vec::new()) };
+
+    let (total, remaining, overdue_count, recent, overdue) = if has_settlements {
+        let is_overdue = "(CASE WHEN coalesce(expected_return_date,'')='' THEN occurred_at<date(?1,'-30 days') ELSE expected_return_date<?1 END)";
+        let totals = format!(
+            "SELECT count(*),coalesce(sum(amount_cents-settled_cents),0),coalesce(sum({is_overdue}),0)
+             FROM finance_pending_settlements WHERE status='open'");
+        let (total, remaining, overdue_count): (i64, i64, i64) = sqlx::query_as(&totals)
+            .bind(today).fetch_one(&mut *db).await.map_err(db_error)?;
+        let standard = format!(
+            "SELECT json_object('kind',kind,'title',substr(title,1,120),'remainingCents',amount_cents-settled_cents,
+                'occurredAt',occurred_at,'expectedReturnDate',nullif(expected_return_date,''),
+                'overdue',json(CASE WHEN {is_overdue} THEN 'true' ELSE 'false' END))
+             FROM finance_pending_settlements WHERE status='open'");
+        let recent = finance_rows(&mut *db, &format!("{standard} ORDER BY occurred_at DESC,id LIMIT 10"), today).await?;
+        let overdue = finance_rows(&mut *db, &format!("{standard} AND {is_overdue} ORDER BY occurred_at,id LIMIT 10"), today).await?;
+        (total, remaining, overdue_count, recent, overdue)
+    } else { (0, 0, 0, Vec::new(), Vec::new()) };
+
+    Ok(json!({"asOf":today,
+        "subscriptions":{"available":has_subscriptions,"activeCount":active,"monthlyCents":yearly / 12 + i64::from(yearly % 12 >= 6),
+            "yearlyCents":yearly,"upcoming":upcoming,"overdue":past_due},
+        "settlements":{"available":has_settlements,"openCount":total,"outstandingCents":remaining,
+            "overdueCount":overdue_count,"overdue":overdue,"recent":recent}
+    }))
 }
 
 async fn cache(
@@ -1507,6 +1566,45 @@ mod tests {
             cfg!(windows)
         );
         assert!(!mentions_repository_path(input, r"D:\Work\Unrelated"));
+    }
+
+    #[test]
+    fn finance_reminders_are_bounded_and_compatible_with_missing_tables() {
+        use sqlx::Connection as _;
+        tauri::async_runtime::block_on(async {
+            let mut db = SqliteConnection::connect(":memory:").await.unwrap();
+            let day = "2026-11-23";
+            let empty = read_finance_reminders(&mut db, day).await.unwrap();
+            assert_eq!(empty["subscriptions"]["available"], false);
+            assert_eq!(empty["subscriptions"]["upcoming"], json!([]));
+            assert_eq!(empty["subscriptions"]["overdue"], json!([]));
+            assert_eq!(empty["settlements"]["available"], false);
+            assert_eq!(empty["settlements"]["recent"], json!([]));
+            db.execute("CREATE TABLE finance_subscriptions(id,name,amount_cents INTEGER,billing_cycle,next_billing_date,active INTEGER);
+                INSERT INTO finance_subscriptions VALUES
+                  ('1','云','1212','monthly','2026-11-30',1),
+                  ('2','季付','1200','quarterly','2026-12-01',1),
+                  ('3','年付','6000','yearly','2026-11-20',1),
+                  ('4','停用','9999','monthly','2026-11-23',0);
+                CREATE TABLE finance_pending_settlements(id,kind,title,amount_cents INTEGER,settled_cents INTEGER,status,occurred_at,expected_return_date);
+                INSERT INTO finance_pending_settlements VALUES
+                  ('1','deposit','旧押金',10000,3000,'open','2026-10-23',''),
+                  ('2','advance','恰好三十天',5000,0,'open','2026-10-24',''),
+                  ('3','lent','预计今天',100,0,'open','2026-09-01','2026-11-23'),
+                  ('4','refundable','已结清',100,100,'settled','2026-10-01','');").await.unwrap();
+            let result = read_finance_reminders(&mut db, day).await.unwrap();
+            assert_eq!(result["subscriptions"]["activeCount"], 3);
+            assert_eq!(result["subscriptions"]["monthlyCents"], 2112);
+            assert_eq!(result["subscriptions"]["yearlyCents"], 25344);
+            assert_eq!(result["subscriptions"]["upcoming"].as_array().unwrap().len(), 1);
+            assert_eq!(result["subscriptions"]["upcoming"][0]["nextBillingDate"], "2026-11-30");
+            assert_eq!(result["subscriptions"]["overdue"].as_array().unwrap().len(), 1);
+            assert_eq!(result["subscriptions"]["overdue"][0]["nextBillingDate"], "2026-11-20");
+            assert_eq!(result["settlements"]["openCount"], 3);
+            assert_eq!(result["settlements"]["outstandingCents"], 12100);
+            assert_eq!(result["settlements"]["overdueCount"], 1);
+            assert_eq!(result["settlements"]["overdue"][0]["title"], "旧押金");
+        });
     }
 
     #[test]

@@ -1,3 +1,5 @@
+import { shiftFinanceDate } from "../finance-planning";
+import { FinancePlanningRepository, financePlanningSchema, settlementTransactionUnlinked } from "./finance-planning-repository";
 import type { LifeDomain } from "../domain-taxonomy";
 import { financeConsumptionTransactions } from "../finance-consumption";
 import { financeCaptureSchema, mergeCaptureTransactions } from "../finance-capture";
@@ -164,15 +166,19 @@ type ReportRow = { report_month: string; content_json: string; model: string; ge
 export class FinanceRepository {
   private initialization: Promise<void> | null = null;
   readonly captures: FinanceCaptureRepository;
+  readonly planning: FinancePlanningRepository;
 
   constructor(
     private readonly database: SqliteDatabase,
     private readonly clock: () => Date = () => new Date(),
-  ) { this.captures = new FinanceCaptureRepository(database, clock); }
+  ) {
+    this.captures = new FinanceCaptureRepository(database, clock);
+    this.planning = new FinancePlanningRepository(database, () => this.ready(), clock);
+  }
 
   private async initialize() {
     this.initialization ??= (async () => {
-      for (const statement of migrations) await this.database.execute(statement);
+      for (const statement of [...migrations, ...financePlanningSchema]) await this.database.execute(statement);
       await this.database.execute(financeCaptureSchema);
       // Official bills stay local. Matching must not rewrite privately synced notification evidence.
       await this.database.execute(`CREATE TABLE IF NOT EXISTS finance_import_capture_matches (
@@ -273,6 +279,22 @@ export class FinanceRepository {
       .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt)).slice(0, safeLimit);
   }
 
+  async listWeeklyReview(today: string) {
+    await this.initialize();
+    const start = shiftFinanceDate(today, -6);
+    const end = shiftFinanceDate(today, 1);
+    const [rows, merchants] = await Promise.all([
+      this.database.select<TransactionRow>(`SELECT * FROM finance_ledger t
+        WHERE occurred_at >= ? AND occurred_at < ?
+        AND NOT EXISTS (SELECT 1 FROM finance_pending_settlements s WHERE s.source_transaction_id=t.id)
+        AND NOT EXISTS (SELECT 1 FROM finance_pending_settlements, json_each(receipt_ids_json) WHERE value=t.id)
+        ORDER BY occurred_at DESC, id`, [start, end]),
+      this.database.select<{ merchant_normalized: string }>(`SELECT DISTINCT merchant_normalized
+        FROM finance_ledger WHERE kind='expense' AND category_confirmed=1 AND occurred_at < ? AND merchant_normalized <> ''`, [start]),
+    ]);
+    return { transactions: rows.map(rowToTransaction), knownMerchants: new Set(merchants.map(({ merchant_normalized }) => merchant_normalized)) };
+  }
+
   async listCalendarExpenses(month: string): Promise<FinanceTransaction[]> {
     await this.initialize();
     assertMonth(month);
@@ -350,22 +372,26 @@ export class FinanceRepository {
     assertTimestamp(entry.occurredAt);
     const amount = positiveCents(entry.amountCents, "金额");
     if (!entry.description.trim() || !isSource(entry.source) || !isCategory(entry.category) || !isBudgetRole(entry.budgetRole)) throw new Error("请检查消费说明、来源和分类");
+    await this.requireUnlinkedTransaction(id);
     const existing = (await this.database.select<TransactionRow>("SELECT * FROM finance_transactions WHERE id=? AND import_batch_id IS NULL", [id]))[0];
     if (!existing) throw new Error("没有找到这笔手工记录");
     const merchant = entry.description.trim();
     const fingerprint = financeDuplicateFingerprint({ ...rowToTransaction(existing), ...entry, merchant });
-    await this.database.execute(`UPDATE finance_transactions SET occurred_at=?,amount_cents=?,description=?,merchant=?,merchant_normalized=?,source=?,account_id=?,category=?,budget_role=?,category_confirmed=?,budget_role_confirmed=?,project_id=?,life_domain=?,value_rating=?,duplicate_fingerprint=?,updated_at=? WHERE id=? AND import_batch_id IS NULL`,
+    const result = await this.database.execute(`UPDATE finance_transactions SET occurred_at=?,amount_cents=?,description=?,merchant=?,merchant_normalized=?,source=?,account_id=?,category=?,budget_role=?,category_confirmed=?,budget_role_confirmed=?,project_id=?,life_domain=?,value_rating=?,duplicate_fingerprint=?,updated_at=? WHERE id=? AND import_batch_id IS NULL AND ${settlementTransactionUnlinked}`,
       [entry.occurredAt, amount, merchant, merchant, normalizeFinanceMerchant(merchant), entry.source, accountIdForSource(entry.source), entry.category, entry.budgetRole, entry.category === "other" ? 0 : 1, entry.budgetRole === "unknown" ? 0 : 1, entry.projectId || null, entry.lifeDomain || null, entry.valueRating, fingerprint, this.clock().toISOString(), id]);
+    if (result.rowsAffected !== 1) throw new Error("账单已变化，请刷新后重试");
   }
 
   async deleteManualTransaction(id: string) {
     await this.initialize();
+    await this.requireUnlinkedTransaction(id);
     const existing = await this.database.select<{ id: string }>("SELECT id FROM finance_transactions WHERE id = ? AND import_batch_id IS NULL AND id NOT LIKE 'finance-capture-%'", [id]);
     if (!existing.length) throw new Error("没有找到这笔补记账单，导入账单和交易通知请在原入口处理");
     const linked = await this.database.select<{ total: number }>("SELECT COUNT(*) AS total FROM finance_transactions WHERE related_transaction_id = ?", [id]);
     if (linked[0]?.total) throw new Error("这笔补记已关联退款，请先解除退款关联再删除");
     // The private journal's DELETE trigger records the tombstone atomically.
     const result = await this.database.execute(`DELETE FROM finance_transactions WHERE id = ? AND import_batch_id IS NULL AND id NOT LIKE 'finance-capture-%'
+      AND ${settlementTransactionUnlinked}
       AND NOT EXISTS (SELECT 1 FROM finance_transactions related WHERE related.related_transaction_id = ?)`, [id, id]);
     if (!result.rowsAffected) throw new Error("账单已变化，请刷新后重试");
   }
@@ -504,15 +530,26 @@ export class FinanceRepository {
   async rollbackBatch(batchId: string) {
     await this.initialize();
     if (!batchId.trim()) throw new Error("导入批次无效");
+    const linkedSettlement = await this.database.select<{ id: string }>(`SELECT id FROM finance_transactions t WHERE import_batch_id=?
+      AND (EXISTS (SELECT 1 FROM finance_pending_settlements WHERE source_transaction_id=t.id)
+        OR EXISTS (SELECT 1 FROM finance_pending_settlements, json_each(receipt_ids_json) WHERE value=t.id)) LIMIT 1`, [batchId]);
+    if (linkedSettlement.length) throw new Error("该批次含挂账或核销流水，请先处理关联");
     const linked = await this.database.select<{ total: number }>(`SELECT COUNT(*) AS total FROM finance_transactions
       WHERE kind='refund' AND COALESCE(import_batch_id,'') <> ?
       AND related_transaction_id IN (SELECT id FROM finance_transactions WHERE import_batch_id=?)`, [batchId, batchId]);
     if (linked[0]?.total) throw new Error("这批付款已关联其他记录的退款，请先解除退款关联再撤销");
     await executeSqliteTransaction(this.database, [
+      { sql: `SELECT json_extract(CASE WHEN EXISTS (SELECT 1 FROM finance_transactions WHERE import_batch_id=? AND NOT (${settlementTransactionUnlinked})) THEN 'linked settlement' ELSE '{}' END, '$')`, bindValues: [batchId] },
       { sql: "DELETE FROM finance_import_capture_matches WHERE transaction_id IN (SELECT id FROM finance_transactions WHERE import_batch_id = ?)", bindValues: [batchId] },
       { sql: "DELETE FROM finance_transactions WHERE import_batch_id = ?", bindValues: [batchId] },
       { sql: "DELETE FROM finance_import_batches WHERE id = ?", bindValues: [batchId] },
     ]);
+  }
+
+  private async requireUnlinkedTransaction(id: string) {
+    const rows = await this.database.select<{ id: string }>(`SELECT id FROM finance_pending_settlements
+      WHERE source_transaction_id=? OR ? IN (SELECT value FROM json_each(receipt_ids_json)) LIMIT 1`, [id, id]);
+    if (rows.length) throw new Error("该流水已关联挂账或核销，请在「挂账与订阅」处理关联");
   }
 
   async listRules(): Promise<FinanceCategoryRule[]> {
@@ -555,6 +592,7 @@ export class FinanceRepository {
     if (!["expense", "income", "refund", "transfer", "repayment", "adjustment"].includes(kind)) throw new Error("交易类型无效");
     const direction = kind === "expense" || kind === "repayment" ? "out" : kind === "income" || kind === "refund" ? "in" : context?.direction ?? transaction.direction;
     if (!["out", "in", "neutral"].includes(direction)) throw new Error("收支方向无效");
+    if (kind !== transaction.kind || direction !== transaction.direction) await this.requireUnlinkedTransaction(transactionId);
     const relatedId = kind === "refund" ? (context?.relatedTransactionId === undefined ? transaction.relatedTransactionId : context.relatedTransactionId) : null;
     if (relatedId) {
       const original = (await this.database.select<TransactionRow>("SELECT * FROM finance_ledger WHERE id = ? AND kind = 'expense'", [relatedId]))[0];
@@ -569,9 +607,10 @@ export class FinanceRepository {
     const role = kind === "expense" ? budgetRole : "unknown";
     const now = this.clock().toISOString();
     const statements: SqliteStatement[] = [{
-      sql: "UPDATE finance_transactions SET category = ?, budget_role = ?, category_confirmed = 1, budget_role_confirmed = ?, kind = ?, direction = ?, related_transaction_id = ?, project_id = ?, life_domain = ?, value_rating = ?, updated_at = ? WHERE id = ?",
-      bindValues: [category, role, role !== "unknown" ? 1 : 0, kind, direction, relatedId, context ? context.projectId : transaction.projectId, context ? context.lifeDomain : transaction.lifeDomain, context ? context.valueRating : transaction.valueRating, now, transactionId],
+      sql: `UPDATE finance_transactions SET category = ?, budget_role = ?, category_confirmed = 1, budget_role_confirmed = ?, kind = ?, direction = ?, related_transaction_id = ?, project_id = ?, life_domain = ?, value_rating = ?, updated_at = ? WHERE id = ? AND kind=? AND direction=? AND ((kind=? AND direction=?) OR (${settlementTransactionUnlinked}))`,
+      bindValues: [category, role, role !== "unknown" ? 1 : 0, kind, direction, relatedId, context ? context.projectId : transaction.projectId, context ? context.lifeDomain : transaction.lifeDomain, context ? context.valueRating : transaction.valueRating, now, transactionId, transaction.kind, transaction.direction, kind, direction],
     }];
+    statements.push({ sql: "SELECT json_extract(CASE WHEN changes()=1 THEN '{}' ELSE 'stale transaction' END, '$')" });
     if (transactionId.startsWith("finance-capture-")) statements.push({
       sql: "UPDATE finance_capture_events SET kind = ?, category = ?, updated_at = ? WHERE transaction_id = ? AND state = 'completed'",
       bindValues: [["expense", "income", "refund", "transfer"].includes(kind) ? kind : "unknown", category, now, transactionId],

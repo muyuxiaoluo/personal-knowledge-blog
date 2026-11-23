@@ -296,6 +296,30 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .wealth-transport-detail { display: flex; gap: 12px; align-items: center; margin-top: 12px; font-size: 12px; }
 .wealth-transport-detail select { min-width: 180px; padding: 8px; background: var(--cream); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; }
 
+.wealth-planning-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:start; gap:14px; }
+.wealth-planning { min-width:0; }
+.wealth-planning-list { list-style:none; padding:0; margin:12px 0; display:grid; gap:8px; }
+.wealth-planning-list > li, .wealth-planning-form, .wealth-planning-totals > div {
+  background:var(--v2-bg,#f8f6f2); border:1px solid var(--v2-border,#e6e0d6); border-radius:12px; padding:12px;
+}
+.wealth-planning-list > li > .wealth-row-actions { margin-top:8px; flex-wrap:wrap; }
+.wealth-planning-row { display:flex; align-items:flex-start; justify-content:space-between; gap:10px; overflow-wrap:anywhere; }
+.wealth-planning-row small { display:block; margin-top:4px; }
+.wealth-planning-form, .wealth-planning-totals { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; align-items:end; }
+.wealth-planning-form { margin-block:10px; align-items:end; }
+.wealth-planning-form > :is(label,div) { display:grid; gap:5px; color:var(--muted); font-size:12px; min-width:0; }
+.wealth-planning-form input {
+  width:100%; min-width:0; padding:7px 9px; border:1px solid var(--v2-border,#e6e0d6); border-radius:8px;
+  background:var(--cream,#fff); color:var(--ink); font:inherit;
+}
+.wealth-planning-form input:focus-visible { outline:2px solid var(--v2-accent,#4b7bec); outline-offset:1px; }
+.wealth-planning-form > small { grid-column:1/-1; }
+.wealth-planning-totals span { display:block; font-size:12px; color:var(--muted); }
+.wealth-followup { color:#82501f; background:#fcf0de; padding:4px 8px; border-radius:8px; }
+.wealth-planning details summary { cursor:pointer; color:var(--wealth-blue); font-size:13px; }
+@media (max-width:1100px) { .wealth-planning-grid { grid-template-columns:minmax(0,1fr); } }
+@media (max-width:660px) { .wealth-planning-form { grid-template-columns:minmax(0,1fr); } }
+
 @media (max-width: 1080px) {
   .wealth-header { align-items: flex-start; flex-direction: column; }
   .wealth-stat-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
