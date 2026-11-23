@@ -1,63 +1,73 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import "./asaba-notes.css";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import type { AttachmentRepository } from "../../app/data/attachment-repository";
 import type { SqliteArticleRepository } from "../../app/data/sqlite-article-repository";
 import type { ProjectSummary } from "../../app/project-types";
-import type { StoredArticle } from "../../app/types";
-import { Button, SelectMenu, useConfirmDialog } from "../DesktopControls";
-import { buildNoteDraft, noteDraftFields } from "./asabaNoteDraft";
+import type { Article, StoredArticle } from "../../app/types";
+import { Button, useConfirmDialog } from "../DesktopControls";
+import AsabaNotesGallery from "./AsabaNotesGallery";
+import { createNoteDraft, prepareNoteForSave } from "./asabaNoteDraft";
 
-const AiMarkdown = lazy(async () => ({ default: (await import("../AiMarkdown")).AiMarkdown }));
+const ArticleEditor = lazy(() => import("../ArticleEditor"));
+const NoteDocument = lazy(async () => ({ default: (await import("../MarkdownDocument")).MarkdownDocument }));
 
 type Props = {
   initialNoteId: string | null;
   repository: SqliteArticleRepository;
-  notes: StoredArticle[];
+  attachmentRepository: AttachmentRepository;
   projects: ProjectSummary[];
-  query: string;
-  onSearch: (query: string) => void;
-  onChanged: (created?: boolean) => void;
+  revision: number;
+  onChanged: () => void;
   onNotice: (message: string) => void;
   onOpenProfile: () => void;
 };
 
-export default function AsabaNotesPane({ initialNoteId, repository, notes, projects, query, onSearch, onChanged, onNotice, onOpenProfile }: Props) {
+export default function AsabaNotesPane({ initialNoteId, repository, attachmentRepository, projects, revision, onChanged, onNotice, onOpenProfile }: Props) {
   const confirm = useConfirmDialog();
   const [opened, setOpened] = useState<StoredArticle | null>(null);
-  const [draft, setDraft] = useState<{ original: StoredArticle | null; fields: ReturnType<typeof noteDraftFields> } | null>(null);
+  const [draft, setDraft] = useState<Article | null>(null);
+  const [reading, setReading] = useState(Boolean(initialNoteId));
   const [busy, setBusy] = useState(false);
   const readRequest = useRef(0);
 
   const openNote = useCallback(async (id: string) => {
     const request = ++readRequest.current;
+    setReading(true);
     try {
       const note = await repository.get(id);
-      if (readRequest.current !== request) return;
+      if (request !== readRequest.current) return;
       if (!note) throw new Error("这条笔记已不可用。");
       setOpened(note);
     } catch (error) {
-      if (readRequest.current === request) onNotice(error instanceof Error ? error.message : "读取笔记失败。");
+      if (request === readRequest.current) onNotice(error instanceof Error ? error.message : "读取笔记失败。");
+    } finally {
+      if (request === readRequest.current) setReading(false);
     }
   }, [repository, onNotice]);
 
   useEffect(() => {
     if (initialNoteId) void openNote(initialNoteId);
+    else {
+      setOpened(null);
+      setDraft(null);
+      setReading(false);
+    }
     return () => { readRequest.current += 1; };
   }, [initialNoteId, openNote]);
 
-  function edit(original: StoredArticle | null) {
-    readRequest.current += 1;
-    setDraft({ original, fields: noteDraftFields(original, projects) });
-  }
-
-  async function save(event: FormEvent) {
-    event.preventDefault();
+  async function save() {
     if (!draft || busy) return;
+    if (!draft.title.trim() || !draft.body.trim()) {
+      onNotice("请填写标题与正文。");
+      return;
+    }
     setBusy(true);
     try {
-      const saved = await repository.save(buildNoteDraft(draft.original, draft.fields, projects));
+      const saved = await repository.save(prepareNoteForSave(draft, opened), { attachments: attachmentRepository });
       setOpened(saved);
       setDraft(null);
-      onChanged(!draft.original);
-      onNotice(draft.original ? "修改已保存。" : "新笔记已保存。");
+      onChanged();
+      onNotice(draft.id ? "修改已保存。" : "新笔记已保存。");
     } catch (error) {
       onNotice(error instanceof Error ? error.message : "保存笔记失败。");
     } finally {
@@ -66,7 +76,6 @@ export default function AsabaNotesPane({ initialNoteId, repository, notes, proje
   }
 
   async function remove(note: StoredArticle) {
-    readRequest.current += 1;
     setBusy(true);
     try {
       if (!await confirm({ title: "删除这条笔记？", subject: note.title,
@@ -83,80 +92,45 @@ export default function AsabaNotesPane({ initialNoteId, repository, notes, proje
     }
   }
 
-  function changeField(field: keyof ReturnType<typeof noteDraftFields>, value: string) {
-    setDraft((current) => current && { ...current, fields: { ...current.fields, [field]: value } });
-  }
-
-  const projectOptions = [
-    { value: "", label: "不关联项目" },
-    ...projects.map(({ id, title }) => ({ value: id, label: title })),
-  ];
-  if (draft?.fields.projectId && !projectOptions.some(({ value }) => value === draft.fields.projectId)) {
-    projectOptions.push({ value: draft.fields.projectId, label: draft.original?.project || "原关联项目" });
-  }
+  const projectTitle = projects.find(({ id }) => id === opened?.projectId)?.title || opened?.project;
 
   return (
-    <section className="asaba-v2-section">
-      <header className="asaba-v2-page-head">
-        <h1>笔记与资料</h1>
-        <div className="asaba-v2-head-actions">
-          <Button size="small" variant="secondary" onClick={onOpenProfile}>编辑个人档案</Button>
-          <Button size="small" variant="primary" disabled={busy || !!draft} onClick={() => edit(null)}>+ 新建笔记</Button>
-        </div>
-      </header>
-      <div className="asaba-v2-notes-workspace">
-        <aside className="asaba-v2-card asaba-v2-notes-list-pane">
-          <div className="asaba-v2-note-search">
-            <input aria-label="搜索笔记" value={query} placeholder="搜索笔记标题或内容…" onChange={(event) => onSearch(event.target.value)} />
-          </div>
-          <div className="asaba-v2-note-list">
-            {notes.map((note) => (
-              <div key={note.id} className={`asaba-v2-note-row${opened?.id === note.id ? " is-selected" : ""}`}>
-                <div className="asaba-v2-note-meta">
-                  <strong>{note.title}</strong>
-                  <small>{note.summary || note.updated.slice(0, 10)}</small>
-                </div>
-                <Button size="small" variant="ghost" disabled={busy || !!draft} aria-label={`阅读 ${note.title}`} onClick={() => void openNote(note.id)}>阅读</Button>
-              </div>
-            ))}
-            {notes.length === 0 && <p className="asaba-v2-card-meta">暂无匹配的本地笔记。</p>}
-          </div>
-        </aside>
-        <article className="asaba-v2-card asaba-v2-notes-reader-pane">
-          {draft ? (
-            <form className="asaba-v2-inline-form" onSubmit={(event) => void save(event)}>
-              <h2 className="asaba-v2-card-title">{draft.original ? "编辑笔记" : "新建笔记"}</h2>
-              <label className="asaba-v2-field">标题<input required value={draft.fields.title} onChange={(event) => changeField("title", event.target.value)} /></label>
-              <label className="asaba-v2-field">正文（支持 Markdown）<textarea required rows={10} value={draft.fields.body} onChange={(event) => changeField("body", event.target.value)} /></label>
-              <div className="asaba-v2-field">关联项目<SelectMenu label="关联项目" value={draft.fields.projectId} options={projectOptions} onChange={(value) => changeField("projectId", value)} /></div>
-              <label className="asaba-v2-field">标签（用逗号分隔）<input value={draft.fields.tags} onChange={(event) => changeField("tags", event.target.value)} /></label>
-              <div className="asaba-v2-card-actions">
-                <Button size="small" variant="primary" type="submit" disabled={busy || !draft.fields.title.trim() || !draft.fields.body.trim()}>保存笔记</Button>
-                <Button size="small" variant="ghost" disabled={busy} onClick={() => setDraft(null)}>取消编辑</Button>
-              </div>
-            </form>
-          ) : opened ? (
-            <>
-              <header className="asaba-v2-card-head">
-                <div>
-                  <h2 className="asaba-v2-card-title">{opened.title}</h2>
-                  <span className="asaba-v2-card-meta">{[opened.updated.slice(0, 10), opened.project, ...opened.tags].filter(Boolean).join(" · ")}</span>
-                </div>
-                <div className="asaba-v2-card-actions">
-                  <Button size="small" variant="secondary" disabled={busy} onClick={() => edit(opened)}>编辑</Button>
-                  <Button size="small" variant="danger" disabled={busy} onClick={() => void remove(opened)}>删除</Button>
-                  <Button size="small" variant="ghost" disabled={busy} onClick={() => { readRequest.current += 1; setOpened(null); }}>关闭</Button>
-                </div>
-              </header>
-              <div className="asaba-v2-note-reader">
-                <Suspense fallback={<p className="asaba-v2-prewrap">{opened.body}</p>}>
-                  <div className="asaba-v2-markdown"><AiMarkdown>{opened.body}</AiMarkdown></div>
-                </Suspense>
-              </div>
-            </>
-          ) : <div className="asaba-v2-reader-empty"><p>选择一篇笔记阅读，或新建笔记。</p></div>}
-        </article>
+    <div className="asaba-notes-workspace">
+      <div hidden={reading || !!draft || !!opened}>
+        <AsabaNotesGallery repository={repository} projects={projects} revision={revision} onOpen={(id) => void openNote(id)}
+          onCreate={() => setDraft(createNoteDraft())} onOpenProfile={onOpenProfile} />
       </div>
-    </section>
+      {reading ? <p className="asaba-v2-card-meta" role="status">正在打开笔记…</p> : draft ? (
+        <section className="asaba-v2-section asaba-note-editor document-stage">
+          <Suspense fallback={<p role="status">正在加载编辑器…</p>}>
+            <ArticleEditor draft={draft} variant="asaba" attachmentRepository={attachmentRepository} projects={projects} saving={busy}
+              onChange={setDraft} onCancel={() => { if (!busy) setDraft(null); }} onSave={() => void save()} />
+          </Suspense>
+        </section>
+      ) : opened && (
+        <section className="asaba-v2-section asaba-note-reading">
+          <header className="asaba-note-reading-head">
+            <Button size="small" variant="ghost" disabled={busy} onClick={() => setOpened(null)}>← 返回笔记列表</Button>
+            <div className="asaba-v2-page-head">
+              <h1>{opened.title}</h1>
+              <div className="asaba-v2-head-actions">
+                <Button size="small" variant="secondary" disabled={busy} onClick={() => setDraft(opened)}>编辑</Button>
+                <Button size="small" variant="danger" disabled={busy} onClick={() => void remove(opened)}>删除</Button>
+              </div>
+            </div>
+            <div className="asaba-note-meta">
+              <time dateTime={opened.updated}>{opened.updated.slice(0, 10)}</time>
+              {projectTitle && <span className="asaba-note-project">{projectTitle}</span>}
+              {opened.tags.map((tag, index) => <span key={index}>{tag}</span>)}
+            </div>
+          </header>
+          <article className="asaba-note-document">
+            <Suspense fallback={<p role="status">正在排版正文…</p>}>
+              <NoteDocument body={opened.body} title={opened.title} attachmentRepository={attachmentRepository} />
+            </Suspense>
+          </article>
+        </section>
+      )}
+    </div>
   );
 }

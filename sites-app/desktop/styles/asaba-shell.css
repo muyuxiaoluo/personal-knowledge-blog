@@ -841,7 +841,6 @@
   .asaba-v2-field input,
   .asaba-v2-field textarea,
   .asaba-v2-quick-add input,
-  .asaba-v2-note-search input,
   .asaba-v2-add-link-row input {
     width: 100%;
     padding: 8px 11px;
@@ -857,7 +856,6 @@
   .asaba-v2-field input:focus,
   .asaba-v2-field textarea:focus,
   .asaba-v2-quick-add input:focus,
-  .asaba-v2-note-search input:focus,
   .asaba-v2-add-link-row input:focus {
     border-color: var(--v2-accent);
     background: var(--v2-surface);
@@ -1145,82 +1143,6 @@
     gap: 8px;
   }
 
-  /* Full-Width Notes Workspace */
-  .asaba-v2-notes-workspace {
-    flex: 1;
-    min-height: 0;
-    display: grid;
-    grid-template-columns: 320px minmax(0, 1fr);
-    gap: 16px;
-    overflow: hidden;
-  }
-
-  .asaba-v2-notes-list-pane,
-  .asaba-v2-notes-reader-pane {
-    display: flex;
-    flex-direction: column;
-    min-height: 0;
-    gap: 12px;
-  }
-
-  .asaba-v2-note-list,
-  .asaba-v2-note-reader {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .asaba-v2-note-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 10px 12px;
-    border-radius: 12px;
-    background: var(--v2-soft);
-    border: 1px solid var(--v2-border);
-  }
-
-  .asaba-v2-note-row.is-selected {
-    border-color: var(--v2-accent);
-    background: var(--v2-accent-soft);
-  }
-
-  .asaba-v2-note-meta {
-    min-width: 0;
-  }
-
-  .asaba-v2-note-meta strong {
-    display: block;
-    font-size: 13.5px;
-    font-weight: 500;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .asaba-v2-note-meta small {
-    display: block;
-    font-size: 12px;
-    color: var(--v2-muted);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .asaba-v2-reader-empty {
-    flex: 1;
-    display: grid;
-    place-items: center;
-    text-align: center;
-    color: var(--v2-muted);
-    font-size: 13.5px;
-    padding: 32px;
-  }
-
   /* Quick Links & Settings View */
   .asaba-v2-sensors-scroll {
     flex: 1;
@@ -1418,7 +1340,6 @@
       grid-template-columns: 236px minmax(0, 1fr);
     }
     .asaba-v2-brief-grid,
-    .asaba-v2-notes-workspace,
     .asaba-v2-add-link-row {
       grid-template-columns: 1fr;
     }

@@ -1,5 +1,11 @@
 import type { Article } from "./types";
 
+export const NOTE_SOURCE_OPTIONS = ["自写", "文章", "视频", "书籍", "对话", "其他"];
+
+export function splitNoteTags(value: string) {
+  return [...new Set(value.split(/[,，、\n]/).map((tag) => tag.trim()).filter(Boolean))];
+}
+
 export function isInboxArticle(article: Pick<Article, "branch">) {
   return article.branch === "待分类";
 }

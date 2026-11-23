@@ -5,6 +5,7 @@ import type {
 } from "../types";
 import type { AttentionSource } from "../asaba-attention";
 import type { AsabaPersistedRef } from "../asaba-agent-types";
+import type { AttachmentRepository } from "./attachment-repository";
 import {
   ArticleRepositoryError,
   sortArticles,
@@ -58,6 +59,7 @@ export async function executeSqliteTransaction(
 }
 
 export type SqliteCreateReceipt = { actionId: string; reference: AsabaPersistedRef };
+type SaveArticleWithAttachments = { attachments: Pick<AttachmentRepository, "articleReferenceStatements"> };
 
 export async function executeSqliteCreateWithReceipt(
   database: SqliteDatabase,
@@ -86,6 +88,15 @@ export async function executeSqliteCreateWithReceipt(
     if (committed?.value !== value) throw error;
   }
 }
+
+export type ArticleSummaryFilter = {
+  view?: "unclassified" | "sources";
+  project?: { id: string; title: string };
+  tag?: string;
+};
+
+const sourceArticleCondition = "collection = 'sources' OR type = '外部资料'";
+const summaryTagsJson = "CASE WHEN json_valid(tags_json) THEN CASE WHEN json_type(tags_json) = 'array' THEN tags_json ELSE '[]' END ELSE '[]' END";
 
 type ArticleRow = {
   id: string;
@@ -384,49 +395,63 @@ export class SqliteArticleRepository implements SyncCapableArticleRepository {
     }
   }
 
-  async listSummaries(limit = 50, offset = 0, query = ""): Promise<StoredArticle[]> {
+  async listSummaries(limit = 50, offset = 0, query = "", filter: ArticleSummaryFilter = {}): Promise<StoredArticle[]> {
     try {
       await this.initialize();
       await this.mutationQueue;
       const safeLimit = Number.isSafeInteger(limit) ? Math.min(200, Math.max(1, limit)) : 50;
       const safeOffset = Number.isSafeInteger(offset) ? Math.max(0, offset) : 0;
       const search = query.trim();
-      const summaryColumns = articleColumns.replace("body,", "'' AS body,");
-      let rows: ArticleRow[];
-      const hasCjk = /[\u3400-\u9fff]/u.test(search);
-      if (search && this.ftsAvailable && !hasCjk && Array.from(search).length >= 3) {
-        const expression = `"${search.replaceAll('"', '""')}"`;
-        rows = await this.database.select<ArticleRow>(
-          `SELECT ${summaryColumns}
-           FROM articles
-           WHERE deleted_at IS NULL
-             AND id IN (SELECT id FROM articles_fts WHERE articles_fts MATCH ?)
-           ORDER BY updated_at DESC LIMIT ? OFFSET ?`,
-          [expression, safeLimit, safeOffset],
-        );
+      const conditions = ["deleted_at IS NULL"];
+      const bindings: SqliteValue[] = [];
+      if (search && this.ftsAvailable && !/[\u3400-\u9fff]/u.test(search) && Array.from(search).length >= 3) {
+        conditions.push("id IN (SELECT id FROM articles_fts WHERE articles_fts MATCH ?)");
+        bindings.push('"' + search.replaceAll('"', '""') + '"');
       } else if (search) {
-        const like = `%${search.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_")}%`;
-        rows = await this.database.select<ArticleRow>(
-          `SELECT ${summaryColumns}
-           FROM articles
-           WHERE deleted_at IS NULL AND (
-             title LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' OR tags_json LIKE ? ESCAPE '\\'
-             OR project LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\'
-           ) ORDER BY updated_at DESC LIMIT ? OFFSET ?`,
-          [like, like, like, like, like, like, safeLimit, safeOffset],
-        );
-      } else {
-        rows = await this.database.select<ArticleRow>(
-          `SELECT ${summaryColumns}
-           FROM articles WHERE deleted_at IS NULL
-           ORDER BY updated_at DESC LIMIT ? OFFSET ?`,
-          [safeLimit, safeOffset],
-        );
+        const like = "%" + search.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_") + "%";
+        const columns = ["title", "summary", "tags_json", "project", "category", "body"];
+        conditions.push("(" + columns.map((column) => column + " LIKE ? ESCAPE '\\'").join(" OR ") + ")");
+        bindings.push(...columns.map(() => like));
       }
+      if (filter.view === "sources") conditions.push("(" + sourceArticleCondition + ")");
+      if (filter.view === "unclassified") {
+        conditions.push("NOT (" + sourceArticleCondition + ")");
+        conditions.push("(trim(category) IN ('', 'uncategorized', '未分类', '未归类') OR branch = '待分类')");
+      }
+      if (filter.project) {
+        const { id, title } = filter.project;
+        conditions.push("((? != '' AND project_id = ?) OR (project_id = '' AND ? != '' AND project = ?))");
+        bindings.push(id, id, title, title);
+      }
+      if (filter.tag) {
+        conditions.push("EXISTS (SELECT 1 FROM json_each(" + summaryTagsJson + ") WHERE type = 'text' AND trim(value) = ?)");
+        bindings.push(filter.tag);
+      }
+      const columns = articleColumns.replace("body,", "'' AS body,");
+      const rows = await this.database.select<ArticleRow>(
+        "SELECT " + columns + " FROM articles WHERE " + conditions.join(" AND ") + " ORDER BY updated_at DESC, id LIMIT ? OFFSET ?",
+        [...bindings, safeLimit, safeOffset],
+      );
       return rows.map(rowToArticle);
     } catch (error) {
       throw new ArticleRepositoryError("读取笔记摘要失败", "read_failed", error);
     }
+  }
+
+  async listSummaryFacets() {
+    await this.initialize();
+    await this.mutationQueue;
+    const [projects, tagRows] = await Promise.all([
+      this.database.select<{ id: string; title: string }>(
+        "SELECT DISTINCT project_id AS id, project AS title FROM articles WHERE deleted_at IS NULL AND (project_id != '' OR project != '')",
+      ),
+      this.database.select<{ tag: string }>(
+        "SELECT trim(value) AS tag FROM articles, json_each(" + summaryTagsJson + ")" +
+        " WHERE articles.deleted_at IS NULL AND json_each.type = 'text' AND trim(value) != ''" +
+        " GROUP BY trim(value) ORDER BY count(DISTINCT articles.id) DESC, tag LIMIT 12",
+      ),
+    ]);
+    return { projects, tags: tagRows.map(({ tag }) => tag) };
   }
 
   async get(id: string): Promise<StoredArticle | null> {
@@ -484,9 +509,9 @@ export class SqliteArticleRepository implements SyncCapableArticleRepository {
     });
   }
 
-  async save(article: Article): Promise<StoredArticle>;
+  async save(article: Article, options?: SaveArticleWithAttachments): Promise<StoredArticle>;
   async save(article: Article, receipt: SqliteCreateReceipt): Promise<void>;
-  async save(article: Article, receipt?: SqliteCreateReceipt): Promise<StoredArticle | void> {
+  async save(article: Article, options?: SqliteCreateReceipt | SaveArticleWithAttachments): Promise<StoredArticle | void> {
     const title = article.title.trim();
     const body = article.body;
     if (!title || !body.trim()) {
@@ -561,11 +586,13 @@ export class SqliteArticleRepository implements SyncCapableArticleRepository {
             expectedVersion,
           ],
         };
-        if (receipt) {
-          await executeSqliteCreateWithReceipt(this.database, [statement], { type: "note", id }, receipt);
+        if (options && "actionId" in options) {
+          await executeSqliteCreateWithReceipt(this.database, [statement], { type: "note", id }, options);
           return;
         }
-        const result = await this.database.execute(statement.sql, statement.bindValues);
+        const result = options && "attachments" in options
+          ? await this.saveArticleAndReferences(id, expectedVersion, statement, await options.attachments.articleReferenceStatements(id, body))
+          : await this.database.execute(statement.sql, statement.bindValues);
 
         if (expectedVersion !== null && result.rowsAffected === 0) {
           throw new ArticleRepositoryError(
@@ -597,6 +624,28 @@ export class SqliteArticleRepository implements SyncCapableArticleRepository {
     } catch (error) {
       if (error instanceof ArticleRepositoryError) throw error;
       throw new ArticleRepositoryError("保存到本地 SQLite 失败", "save_failed", error);
+    }
+  }
+
+  private async saveArticleAndReferences(
+    id: string,
+    expectedVersion: number | null,
+    article: SqliteStatement,
+    references: SqliteStatement[],
+  ): Promise<SqliteExecuteResult> {
+    try {
+      await executeSqliteTransaction(this.database, [
+        article,
+        { sql: "SELECT json_extract(CASE WHEN changes() = 1 THEN '{}' ELSE 'stale note' END, '$')" },
+        ...references,
+      ]);
+      return { rowsAffected: 1 };
+    } catch (error) {
+      if (expectedVersion !== null) {
+        const [current] = await this.database.select<{ version: number }>("SELECT version FROM articles WHERE id = ?", [id]);
+        if (current?.version !== expectedVersion) return { rowsAffected: 0 };
+      }
+      throw error;
     }
   }
 

@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { ArticleRepository } from "./article-repository";
-import type { SqliteDatabase } from "./sqlite-article-repository";
+import { executeSqliteTransaction, type SqliteDatabase, type SqliteStatement } from "./sqlite-article-repository";
 
 const MAX_ORIGINAL_BYTES = 25 * 1024 * 1024;
 const MAX_PREVIEW_BYTES = 5 * 1024 * 1024;
@@ -479,11 +479,11 @@ export class AttachmentRepository {
     }
   }
 
-  async replaceArticleReferences(articleId: string, body: string) {
+  async articleReferenceStatements(articleId: string, body: string): Promise<SqliteStatement[]> {
     await this.initialize();
     const ids = attachmentIds(body);
     const now = new Date().toISOString();
-    const statements = [
+    return [
       { sql: "DELETE FROM article_attachment_refs WHERE article_id = ?", bindValues: [articleId] },
       ...ids.map((id, ordinal) => ({
         sql: `INSERT INTO article_attachment_refs(article_id, attachment_id, ordinal, created_at)
@@ -501,10 +501,10 @@ export class AttachmentRepository {
         bindValues: [now],
       },
     ];
-    if (this.database.transaction) await this.database.transaction(statements);
-    else {
-      for (const statement of statements) await this.database.execute(statement.sql, statement.bindValues);
-    }
+  }
+
+  async replaceArticleReferences(articleId: string, body: string) {
+    await executeSqliteTransaction(this.database, await this.articleReferenceStatements(articleId, body));
   }
 
   async cleanupAbandonedDrafts() {

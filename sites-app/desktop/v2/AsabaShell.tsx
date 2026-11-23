@@ -13,7 +13,7 @@ import type { SqliteArticleRepository } from "../../app/data/sqlite-article-repo
 import type { SqliteProjectRepository } from "../../app/data/sqlite-project-repository";
 import { localDate } from "../../app/date-helpers";
 import type { ProjectDetail, ProjectSummary } from "../../app/project-types";
-import type { StoredArticle } from "../../app/types";
+import type { AttachmentRepository } from "../../app/data/attachment-repository";
 import type { QuickLink } from "../../app/workspace-preferences";
 import { asabaAgentApi } from "../asabaAgentApi";
 import { companionApi } from "../companionApi";
@@ -41,6 +41,7 @@ type ProjectViewMode = "active" | "archived";
 
 export type AsabaShellProps = {
   articleRepository: SqliteArticleRepository;
+  attachmentRepository: AttachmentRepository;
   projectRepository: SqliteProjectRepository;
   dashboardRepository: DashboardRepository;
   healthRepository: HealthRepository;
@@ -94,6 +95,7 @@ function fileNameOf(filePath: string) {
 
 export function AsabaShell({
   articleRepository,
+  attachmentRepository,
   projectRepository,
   dashboardRepository,
   healthRepository,
@@ -142,10 +144,7 @@ export function AsabaShell({
   const [profileText, setProfileText] = useState("");
   const [profileLoaded, setProfileLoaded] = useState(false);
   const [profileSaving, setProfileSaving] = useState(false);
-  const [noteQuery, setNoteQuery] = useState("");
-  const [notes, setNotes] = useState<StoredArticle[]>([]);
   const [noteFocusId, setNoteFocusId] = useState<string | null>(null);
-  const noteRequest = useRef(0);
 
   // Sensors, DeepSeek Balance & Quick Links state
   const [ambient, setAmbient] = useState<AmbientSummary>({
@@ -175,18 +174,6 @@ export function AsabaShell({
     }
   }, [projectRepository]);
 
-  const loadNotes = useCallback(async (query: string) => {
-    const request = ++noteRequest.current;
-    try {
-      const list = await articleRepository.listSummaries(40, 0, query.trim() || undefined);
-      if (request === noteRequest.current) setNotes(list);
-    } catch {
-      if (request === noteRequest.current) setNotice("无法读取本地笔记。");
-    }
-  }, [articleRepository]);
-
-  useEffect(() => { void loadNotes(noteQuery); }, [loadNotes, noteQuery, dataRevision]);
-
   useEffect(() => {
     if (tab !== "projects" || lifeView || !isTauri()) return;
     let active = true;
@@ -213,9 +200,8 @@ export function AsabaShell({
     onRepositoryChange?.();
   }
 
-  function notesChanged(created = false) {
-    if (created && noteQuery) setNoteQuery("");
-    else void loadNotes(noteQuery);
+  function notesChanged() {
+    setProjectRevision((current) => current + 1);
     onRepositoryChange?.();
   }
 
@@ -284,7 +270,6 @@ export function AsabaShell({
     repositories,
     onDataCommitted: () => {
       void loadProjects();
-      void loadNotes(noteQuery);
       setProjectRevision((current) => current + 1);
       onRepositoryChange?.();
     },
@@ -568,7 +553,6 @@ export function AsabaShell({
               onClick={() => { setNoteFocusId(null); setTab("memory"); }}
             >
               <span>▤ 笔记与资料</span>
-              <small>{notes.length}</small>
             </Button>
             <Button
               variant={activeNavTab === "sensors" ? "primary" : "ghost"}
@@ -845,7 +829,7 @@ export function AsabaShell({
                 onFolderChange={(folder) => updateFolder(selectedProjectId, folder)}
                 onAsk={() => void handleSend(projectProgressPrompt(selectedProject.project))}
                 onAnalyze={() => void handleSend(projectProgressPrompt(selectedProject.project, true))}
-                onOpenNote={(id) => { setNoteFocusId(id); setNoteQuery(""); setTab("memory"); }}
+                onOpenNote={(id) => { setNoteFocusId(id); setTab("memory"); }}
               />
             ) : (
               <section className="asaba-v2-section">
@@ -989,8 +973,8 @@ export function AsabaShell({
 
         {!lifeView && tab === "memory" && (
           <Suspense fallback={<p role="status">正在打开笔记与资料…</p>}>
-            <AsabaNotesPane initialNoteId={noteFocusId} repository={articleRepository} notes={notes} projects={projects} query={noteQuery}
-              onSearch={setNoteQuery} onChanged={notesChanged} onNotice={setNotice} onOpenProfile={() => setProfileOpen(true)} />
+            <AsabaNotesPane initialNoteId={noteFocusId} repository={articleRepository} attachmentRepository={attachmentRepository}
+              projects={projects} revision={dataRevision + projectRevision} onChanged={notesChanged} onNotice={setNotice} onOpenProfile={() => setProfileOpen(true)} />
           </Suspense>
         )}
 

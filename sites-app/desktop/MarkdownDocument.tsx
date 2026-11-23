@@ -72,7 +72,6 @@ function AttachmentImage({
         if (!active) return;
         objectUrl = URL.createObjectURL(blob);
         setSource(objectUrl);
-        onReady?.();
       })
       .catch(() => {
         if (active) setMissing(true);
@@ -81,10 +80,18 @@ function AttachmentImage({
       active = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [attachmentId, onReady, original, repository]);
+  }, [attachmentId, original, repository]);
+
+  useEffect(() => {
+    if (missing || source !== transparentPixel) onReady?.();
+  }, [missing, onReady, source]);
 
   if (missing) {
-    return <span className="attachment-missing" role="img" aria-label={alt || "图片缺失"}>图片暂时不可用</span>;
+    const label = alt || "图片缺失";
+    return <span className="attachment-missing" role="img" aria-label={label}
+      data-attachment-id={attachmentId} data-attachment-source={`attachment://${attachmentId}`}>
+      图片暂时不可用
+    </span>;
   }
   return (
     <img

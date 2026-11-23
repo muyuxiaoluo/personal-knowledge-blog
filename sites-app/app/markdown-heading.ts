@@ -28,7 +28,7 @@ function mapPositionThroughEdits(position: number, edits: PrefixEdit[]) {
 export function toggleMarkdownHeading(
   body: string,
   selection: MarkdownTextSelection,
-  level: 1 | 2,
+  level: 1 | 2 | 3,
 ) {
   const start = Math.max(0, Math.min(selection.start, body.length));
   const end = Math.max(start, Math.min(selection.end, body.length));

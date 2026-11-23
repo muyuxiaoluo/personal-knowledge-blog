@@ -1,4 +1,5 @@
 import type { Article } from "../../app/types";
+import { plainNoteExcerpt } from "./asabaNoteCatalog";
 
 const newNote: Article = {
   id: "", slug: "", collection: "notes", collectionLabel: "笔记",
@@ -7,6 +8,18 @@ const newNote: Article = {
   project: "", projectId: "", confidence: "", source: ["自写"], reviewDate: "",
   summary: "", next: "", body: "",
 };
+
+export function createNoteDraft(): Article {
+  return { ...newNote, source: [...newNote.source], tags: [] };
+}
+
+export function prepareNoteForSave(draft: Article, original: Article | null): Article {
+  return {
+    ...draft,
+    title: draft.title.trim(),
+    summary: draft.body === original?.body ? original.summary : plainNoteExcerpt(draft.body),
+  };
+}
 
 export function noteDraftFields(note: Article | null, projects: Array<{ id: string; title: string }>) {
   const legacyProject = note?.project && projects.find((project) => project.title === note.project);
@@ -24,18 +37,14 @@ export function buildNoteDraft(
   projects: Array<{ id: string; title: string }>,
 ): Article {
   const project = projects.find(({ id }) => id === fields.projectId);
-  const bodyChanged = fields.body !== original?.body;
-  return {
-    ...(original ?? newNote),
-    title: fields.title.trim(),
+  return prepareNoteForSave({
+    ...(original ?? createNoteDraft()),
+    title: fields.title,
     body: fields.body,
-    summary: bodyChanged
-      ? Array.from(fields.body.replace(/\s+/g, " ").trim()).slice(0, 140).join("")
-      : original?.summary ?? "",
     tags: original && fields.tags === original.tags.join("，")
       ? original.tags
       : [...new Set(fields.tags.split(/[,，、\n]/).map((tag) => tag.trim()).filter(Boolean))],
     projectId: fields.projectId,
     project: project?.title ?? (original && noteDraftFields(original, projects).projectId === fields.projectId ? original.project : ""),
-  };
+  }, original);
 }

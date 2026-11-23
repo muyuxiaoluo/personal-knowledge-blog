@@ -11,6 +11,7 @@ import {
   type SqliteValue,
 } from "../app/data/sqlite-article-repository";
 import type { Article } from "../app/types";
+import { AttachmentRepository, attachmentUri } from "../app/data/attachment-repository";
 import { SqliteProjectRepository } from "../app/data/sqlite-project-repository";
 import { initialProjectSeeds } from "../app/data/project-seeds";
 import { UniversalSyncRepository } from "../app/data/universal-sync-repository";
@@ -87,6 +88,70 @@ test("links only the current unassigned collection to a live project and syncs t
   assert.equal(await articles.linkAttentionSource(second.id, second.storage.version, project.id, project.title), false);
   await articles.remove(second.id);
   assert.equal(await articles.linkAttentionSource(second.id, second.storage.version, project.id, project.title), false);
+  database.close();
+});
+
+test("note filters and facets reach older notes before pagination and return summaries only", async () => {
+  const database = new DatabaseSync(":memory:");
+  const repository = new SqliteArticleRepository(new NodeSqliteAdapter(database), { seedArticles: [], deviceId: "notes" });
+  const [latest, older, source, deleted] = await Promise.all([
+    repository.save({ ...seedArticle, id: "notes/new", title: "新记录", tags: ["通用"] }),
+    repository.save({ ...seedArticle, id: "notes/old", project: "论文", category: "uncategorized", tags: ["论文", "通用"], body: "早期的实验方案" }),
+    repository.save({ ...seedArticle, id: "sources/saved", collection: "sources", category: "uncategorized", tags: ["通用"], projectId: "paper", project: "论文" }),
+    repository.save({ ...seedArticle, id: "notes/deleted", tags: ["隐藏"], project: "隐藏项目" }),
+  ]);
+  await repository.remove(deleted.id);
+  const dates = database.prepare("UPDATE articles SET updated_at = ? WHERE id = ?");
+  dates.run("2026-11-20", latest.id);
+  dates.run("2026-01-01", older.id);
+  dates.run("2026-10-01", source.id);
+  assert.deepEqual((await repository.listSummaries(1)).map(({ id }) => id), [latest.id]);
+  const project = { id: "paper", title: "论文" };
+  const filtered = await repository.listSummaries(1, 0, "实验方案", { project, tag: "论文", view: "unclassified" });
+  assert.deepEqual(filtered.map(({ id, body }) => [id, body]), [[older.id, ""]]);
+  assert.deepEqual((await repository.listSummaries(1, 1, "", { project })).map(({ id }) => id), [older.id]);
+  assert.deepEqual((await repository.listSummaries(1, 0, "", { view: "sources" })).map(({ id }) => id), [source.id]);
+  assert.deepEqual((await repository.listSummaries(5, 0, "", { view: "unclassified" })).map(({ id }) => id), [older.id]);
+  assert.deepEqual((await repository.listSummaryFacets()).tags, ["通用", "论文"]);
+  database.close();
+});
+
+test("saving a note keeps image references atomic on a write failure or stale draft", async () => {
+  const database = new DatabaseSync(":memory:");
+  const adapter = new NodeSqliteAdapter(database);
+  const repository = new SqliteArticleRepository(adapter, { seedArticles: [], deviceId: "notes" });
+  const attachments = new AttachmentRepository(adapter);
+  await repository.ready();
+  await attachments.initialize();
+  const insertImage = database.prepare(`
+    INSERT INTO attachments (id, original_hash, preview_hash, original_mime_type, preview_mime_type,
+      file_name, width, height, original_bytes, preview_bytes, created_at, updated_at)
+    VALUES (?, ?, ?, 'image/png', 'image/png', 'fixture.png', 1, 1, 1, 1, '2026-11-22', '2026-11-22')
+  `);
+  const first = "fixture-image-first";
+  const second = "fixture-image-second";
+  insertImage.run(first, "a".repeat(64), "a".repeat(64));
+  insertImage.run(second, "b".repeat(64), "b".repeat(64));
+  const firstBody = `![第一张图](${attachmentUri(first)})`;
+  const secondBody = `![第二张图](${attachmentUri(second)})`;
+  const original = await repository.save({ ...seedArticle, body: firstBody }, { attachments });
+  const references = database.prepare("SELECT attachment_id FROM article_attachment_refs WHERE article_id = ?");
+  assert.equal(references.get(original.id)?.attachment_id, first);
+
+  database.exec(`
+    CREATE TRIGGER test_reference_failure BEFORE INSERT ON article_attachment_refs
+    BEGIN SELECT RAISE(ABORT, 'test write failure'); END
+  `);
+  await assert.rejects(() => repository.save({ ...original, body: secondBody }, { attachments }), /保存到本地 SQLite 失败/);
+  assert.equal((await repository.get(original.id))?.body, firstBody);
+  assert.equal(references.get(original.id)?.attachment_id, first);
+  database.exec("DROP TRIGGER test_reference_failure");
+
+  const saved = await repository.save({ ...original, body: secondBody }, { attachments });
+  await assert.rejects(() => repository.save(original, { attachments }), /当前草稿没有覆盖新版本/);
+  assert.equal((await repository.get(saved.id))?.storage.version, original.storage.version + 1);
+  assert.equal(references.get(saved.id)?.attachment_id, second);
+  assert.equal(database.prepare("SELECT ever_referenced FROM attachments WHERE id = ?").get(second)?.ever_referenced, 1);
   database.close();
 });
 

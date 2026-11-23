@@ -931,6 +931,7 @@ export function DesktopApp() {
         ) : (
           <AsabaShell
             articleRepository={runtime.articleRepository}
+            attachmentRepository={runtime.attachmentRepository}
             projectRepository={runtime.projectRepository}
             dashboardRepository={runtime.dashboardRepository}
             healthRepository={runtime.healthRepository}
