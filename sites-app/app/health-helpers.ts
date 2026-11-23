@@ -18,7 +18,7 @@ export type HealthDayAnalysis = {
 const mealSignalKeywords = [
   { label: "主食", words: ["饭", "米", "面", "粉", "粥", "馒头", "包子", "面包", "燕麦", "玉米", "红薯", "土豆"] },
   { label: "蔬菜", words: ["菜", "青椒", "西兰花", "番茄", "黄瓜", "白菜", "菠菜", "萝卜", "菌", "蘑菇"] },
-  { label: "优质蛋白", words: ["蛋", "鸡", "鱼", "虾", "牛肉", "猪肉", "豆", "奶", "酸奶", "豆腐"] },
+  { label: "优质蛋白", words: ["蛋", "鸡", "鱼", "虾", "牛肉", "猪肉", "黄豆", "毛豆", "豆腐", "豆干", "豆浆", "奶", "酸奶"] },
   { label: "水果", words: ["水果", "苹果", "香蕉", "橙", "梨", "葡萄", "莓", "桃", "西瓜"] },
 ] as const;
 
@@ -166,6 +166,7 @@ export function buildHealthAiInput(input: {
       steps: item.steps,
       weightKg: item.weightKg,
       energyLevel: item.energyLevel,
+      feelingTags: item.feelingTags,
     }));
   const mealSummary = meals.map((meal) => ({ slot: meal.slot, eatenAt: meal.eatenAt, description: meal.description }));
   return {
@@ -190,6 +191,7 @@ export function buildHealthAiInput(input: {
       calculatedSleepMinutes: resolveSleepMinutes(daily),
       sleepQuality: daily.sleepQuality,
       energyLevel: daily.energyLevel,
+      feelingTags: daily.feelingTags,
       steps: daily.steps,
       weightKg: daily.weightKg,
       activityMinutes: daily.activityMinutes,

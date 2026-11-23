@@ -14,6 +14,12 @@ export type HealthProfile = {
   updatedAt: string;
 };
 
+export const healthFeelingTags = ["状态不错", "有点困", "脑子发糊", "熬夜后遗症", "偏累"] as const;
+export type HealthFeelingTag = (typeof healthFeelingTags)[number];
+
+export const mealStructureTags = ["碳水为主", "缺绿叶菜", "蛋白偏少", "蛋白充足", "蔬菜充足", "清淡均衡", "晚餐偏晚", "夜宵/偏晚加餐"] as const;
+export type MealStructureTag = (typeof mealStructureTags)[number];
+
 export type HealthDailyLog = {
   date: string;
   sleepMinutes: number | null;
@@ -22,6 +28,7 @@ export type HealthDailyLog = {
   awakeMinutes: number | null;
   sleepQuality: number | null;
   energyLevel: number | null;
+  feelingTags: HealthFeelingTag[];
   steps: number | null;
   weightKg: number | null;
   activityMinutes: number | null;
@@ -38,6 +45,8 @@ export type HealthMeal = {
   slot: HealthMealSlot;
   eatenAt: string;
   description: string;
+  /** Null uses the local estimate. An empty list explicitly hides all tags. */
+  structureTags?: MealStructureTag[] | null;
   updatedAt: string;
 };
 
@@ -87,6 +96,7 @@ export function emptyHealthDailyLog(date: string): HealthDailyLog {
     awakeMinutes: null,
     sleepQuality: null,
     energyLevel: null,
+    feelingTags: [],
     steps: null,
     weightKg: null,
     activityMinutes: null,

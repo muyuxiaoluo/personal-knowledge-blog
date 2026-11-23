@@ -50,16 +50,18 @@ test("Xiaomi avoids mixing sources and ignores incomplete sleep", () => {
 
 test("Xiaomi preserves existing manual data and unrelated health fields", async () => {
   const db = new DatabaseSync(":memory:"), repo = new HealthRepository(new Adapter(db));
-  await repo.saveDay({ ...emptyHealthDailyLog("2026-10-25"), steps: 800, sleepMinutes: 400, sleepStart: "23:30", sleepEnd: "07:10", note: "手动备注", weightKg: 60, energyLevel: 4 }, [{ date: "2026-10-25", slot: "breakfast", eatenAt: "08:00", description: "鸡蛋", updatedAt: "" }]);
+  await repo.saveDay({ ...emptyHealthDailyLog("2026-10-25"), steps: 800, sleepMinutes: 400, sleepStart: "23:30", sleepEnd: "07:10", note: "手动备注", weightKg: 60, energyLevel: 4, feelingTags: ["偏累"] }, [{ date: "2026-10-25", slot: "breakfast", eatenAt: "08:00", description: "鸡蛋", updatedAt: "" }]);
   const result = await repo.applyXiaomiSnapshot(fixture());
   assert.equal(result.protectedDays, 1);
   const saved = await repo.getDaily("2026-10-25");
   assert.equal(saved.steps, 800); assert.equal(saved.sleepMinutes, 400);
   assert.equal(saved.note, "手动备注"); assert.equal(saved.weightKg, 60); assert.equal(saved.energyLevel, 4);
+  assert.deepEqual(saved.feelingTags, ["偏累"]);
   assert.equal((await repo.listMeals("2026-10-25"))[0].description, "鸡蛋");
   assert.equal((await repo.getXiaomiDay("2026-10-25"))?.stepsLocked, true);
   const restored = await repo.restoreXiaomiDay("2026-10-25");
   assert.equal(restored.steps, 1200); assert.equal(restored.sleepMinutes, 450); assert.equal(restored.note, "手动备注");
+  assert.deepEqual(restored.feelingTags, ["偏累"]);
   assert.equal((await repo.getXiaomiDay("2026-10-25"))?.stepsLocked, false);
   db.close();
 });

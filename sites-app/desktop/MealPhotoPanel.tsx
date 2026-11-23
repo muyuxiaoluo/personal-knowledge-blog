@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { MealPhotoRepository } from "../app/data/meal-photo-repository";
 import { mealSlotAt, prepareMealPhoto, type MealPhoto } from "../app/meal-photo";
 import { healthMealSlots } from "../app/health-types";
+import { inferDietStructure } from "../app/health-diet-structure";
+import { DietTags } from "./HealthMealEntry";
 import { Button } from "./DesktopControls";
 import { desktopApi } from "./integrationApi";
 
@@ -48,12 +50,13 @@ export function MealPhotoPanel({ repository, date, dirty, hasKey, onConfirmed, o
     finally { setBusy(""); }
   };
   return <div className="health-photo-panel" role="region" aria-label="餐食照片">
-    <header><div><strong>餐食照片</strong><p>保存照片与可修改的草稿，确认后追加到该餐记录。</p></div><Button size="small" disabled={Boolean(busy)} onClick={() => input.current?.click()}>导入照片</Button></header>
+    <header><div><strong>餐食照片</strong><p>可先保存照片，再决定要不要识别。</p></div><Button size="small" disabled={Boolean(busy)} onClick={() => input.current?.click()}>导入照片</Button></header>
     <input ref={input} className="health-meal-file" type="file" multiple accept="image/jpeg,image/png,image/webp" aria-label="导入餐食照片" onChange={e => { const files = Array.from(e.currentTarget.files ?? []); e.currentTarget.value = ""; void importPhotos(files); }} />
-    <p className="health-meal-photo-note">点击“识别照片”后发送这张压缩照片给已配置的 AI 图片识别服务。确认后才写入餐食。</p>
-    {!hasKey && <p className="health-meal-photo-note">请先在“设置 → AI 与模型”配置图片识别所用的 API Key。</p>}
-    {dirty && <p className="health-meal-photo-note">请先保存当天编辑，再确认照片草稿。</p>}
-    {photos.length === 0 && <p className="health-photo-empty">这一天还没有餐食照片，可先导入电脑里的照片。</p>}
+    {photos.some((photo) => !photo.reviewed) && <p className="health-meal-photo-note">
+      {dirty ? "请先保存当天编辑，再确认照片草稿。" : hasKey
+        ? "点击识别会发送这张压缩照片。可修改描述，确认后才写入餐食。"
+        : "可手写描述。使用照片识别前，请先配置 API Key。"}
+    </p>}
     <div className="health-photo-grid">{photos.map(photo => <article className="health-photo-card" key={photo.id}>
       <img src={photo.imageDataUrl} alt={`${photo.eatenAt} ${healthMealSlots.find(s => s.value === photo.slot)?.label}餐食照片`} loading="lazy" />
       <p>{photo.eatenAt} · {healthMealSlots.find(s => s.value === photo.slot)?.label} · {photo.reviewed ? "已记入餐食" : "待确认"}</p>
@@ -63,6 +66,7 @@ export function MealPhotoPanel({ repository, date, dirty, hasKey, onConfirmed, o
           setBusy(photo.id); setMessage(""); onSaving(true);
           void repository.confirm(photo.id, drafts[photo.id] ?? photo.description).then(onConfirmed).then(refresh).catch(error => setMessage(error instanceof Error ? error.message : "保存未完成，请重试。")).finally(() => { setBusy(""); onSaving(false); });
         }}>确认记入该餐</Button></div></>}
+      <DietTags tags={inferDietStructure({ ...photo, description: drafts[photo.id] ?? photo.description })} />
       {removing === photo.id ? <div><p>删除这张照片？已确认的餐食文字会保留。</p><Button size="small" disabled={Boolean(busy)} onClick={() => setRemoving("")}>取消</Button><Button size="small" variant="danger" disabled={Boolean(busy)} onClick={() => { setBusy(photo.id); void repository.remove(photo.id).then(refresh).then(() => setRemoving("")).catch(() => setMessage("删除未完成，请重试。")).finally(() => setBusy("")); }}>确认删除照片</Button></div> : <Button size="small" variant="quiet" disabled={Boolean(busy)} onClick={() => setRemoving(photo.id)}>删除照片</Button>}
     </article>)}</div>
     {message && <p role="status">{message}</p>}

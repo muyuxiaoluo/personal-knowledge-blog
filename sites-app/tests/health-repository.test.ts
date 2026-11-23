@@ -135,12 +135,33 @@ test("upgrades legacy health rows and keeps unknown awake time distinct from zer
     steps INTEGER, weight_kg REAL, activity_minutes INTEGER, activity_note TEXT NOT NULL DEFAULT '',
     note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
   );
-  INSERT INTO health_daily_logs VALUES ('2026-08-30', '23:00', '07:00', 0, NULL, NULL, NULL, NULL, NULL, '', '', 'now', 'now');`);
+  INSERT INTO health_daily_logs VALUES ('2026-08-30', '23:00', '07:00', 0, NULL, 4, NULL, 62.5, NULL, '', '', 'now', 'now');
+  CREATE TABLE health_meals (meal_date TEXT, slot TEXT, eaten_at TEXT, description TEXT, updated_at TEXT, PRIMARY KEY(meal_date, slot));
+  INSERT INTO health_meals VALUES ('2026-08-30', 'lunch', '12:00', '旧餐食记录', 'now');`);
   const repository = new HealthRepository(new NodeSqliteAdapter(database));
   const legacy = await repository.getDaily("2026-08-30");
   assert.equal(legacy.sleepMinutes, null);
   assert.equal(legacy.awakeMinutes, null);
-  const saved = await repository.saveDaily({ ...legacy, sleepMinutes: 450, awakeMinutes: 0 });
-  assert.equal((await repository.getDaily(saved.date)).awakeMinutes, 0);
+  assert.deepEqual(legacy.feelingTags, []);
+  const saved = await repository.saveDaily({ ...legacy, sleepMinutes: 450, awakeMinutes: 0, feelingTags: ["有点困", "有点困", "偏累"] });
+  const reopened = new HealthRepository(new NodeSqliteAdapter(database));
+  const reread = await reopened.getDaily(saved.date);
+  assert.equal(reread.awakeMinutes, 0);
+  assert.equal(reread.weightKg, 62.5);
+  assert.equal(reread.energyLevel, 4);
+  assert.deepEqual(reread.feelingTags, ["有点困", "偏累"]);
+  await reopened.saveDay({ ...reread, feelingTags: [] }, []);
+  assert.deepEqual((await reopened.getDaily(saved.date)).feelingTags, []);
+
+  const [meal] = await reopened.listMealsBetween("2026-08-30", "2026-08-30");
+  assert.equal(meal.description, "旧餐食记录");
+  assert.equal(meal.structureTags, null);
+  await reopened.saveMeal({ ...meal, structureTags: ["蔬菜充足"] });
+  await repository.saveMeal({ ...meal, structureTags: undefined, description: "旧端继续编辑" });
+  assert.deepEqual((await reopened.listMeals(meal.date))[0].structureTags, ["蔬菜充足"]);
+  await reopened.saveMeal({ ...meal, structureTags: [] });
+  assert.deepEqual((await reopened.listMeals(meal.date))[0].structureTags, []);
+  await reopened.saveMeal({ ...meal, structureTags: null });
+  assert.equal((await reopened.listMeals(meal.date))[0].structureTags, null);
   database.close();
 });

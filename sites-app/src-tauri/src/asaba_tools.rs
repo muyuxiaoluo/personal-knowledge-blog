@@ -532,7 +532,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         function("read_window_timeline", "读取今日前台应用停留时长与近期窗口标题。窗口标题只能说明前台显示过什么，不能证明用户做过什么。", json!({}), &[]),
         function("search_project_history", "按关键词检索项目的历史决定、进展日志、已确认成果、观察记录和提案评估。可选 projectId。", json!({"query":string,"projectId":string}), &["query"]),
         function("read_finance_reminders", "读取本地订阅汇总、七天扣费提醒和待结清挂账。仅在用户询问这些财务事项时使用。金额单位为分。", json!({}), &[]),
-        function("read_ambient_sensors", "只读天气、近七天健康、今日专注及 AI 资讯缓存。", json!({}), &[]),
+        function("read_ambient_sensors", "只读天气、近七天睡眠步数、体感备注和餐食摘要、今日专注及 AI 资讯缓存。", json!({}), &[]),
         function("web_search", "搜索公开网页。使用公开关键词，避免向搜索服务提交私人档案、笔记或文件内容。", json!({"query":string}), &["query"]),
         function("read_local_file", "读取本轮明确附带文件的正文。使用附件 ID。", json!({"attachmentId":string}), &["attachmentId"]),
         function("save_note", "生成待用户确认的笔记保存卡。", json!({"title":string,"markdown":string}), &["title","markdown"]),
@@ -1081,10 +1081,15 @@ async fn ambient(db: &mut SqliteConnection, now: chrono::DateTime<Local>) -> Res
     };
     let mut health = BTreeMap::<String, Value>::new();
     if has_table(&mut *db, "health_daily_logs").await? {
-        let minutes: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pragma_table_info('health_daily_logs') WHERE name='sleep_minutes')")
-            .fetch_one(&mut *db).await.map_err(db_error)?;
-        let sql = format!("SELECT log_date,steps,sleep_start,sleep_end,{} AS minutes FROM health_daily_logs WHERE log_date BETWEEN ? AND ?",
-            if minutes { "sleep_minutes" } else { "NULL" });
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('health_daily_logs')")
+                .fetch_all(&mut *db).await.map_err(db_error)?;
+        let optional = |name: &'static str| if columns.iter().any(|column| column == name) { name } else { "NULL" };
+        let sql = format!(
+            "SELECT log_date,steps,sleep_start,sleep_end,{} AS minutes,{} AS feelings,{} AS note
+             FROM health_daily_logs WHERE log_date BETWEEN ? AND ?",
+            optional("sleep_minutes"), optional("feeling_tags_json"), optional("note"),
+        );
         for row in sqlx::query(&sql)
             .bind(&since)
             .bind(&day)
@@ -1092,9 +1097,20 @@ async fn ambient(db: &mut SqliteConnection, now: chrono::DateTime<Local>) -> Res
             .await
             .map_err(db_error)?
         {
-            health.insert(row.get("log_date"), json!({"steps":row.get::<Option<i64>,_>("steps"),
+            let mut record = json!({"steps":row.get::<Option<i64>,_>("steps"),
                 "sleepStart":row.get::<String,_>("sleep_start"),"sleepEnd":row.get::<String,_>("sleep_end"),
-                "sleepMinutes":row.get::<Option<i64>,_>("minutes")}));
+                "sleepMinutes":row.get::<Option<i64>,_>("minutes")});
+            let feelings = health_tags(row.get("feelings"), &["状态不错", "有点困", "脑子发糊", "熬夜后遗症", "偏累"]);
+            if !feelings.is_empty() {
+                record["feelingTags"] = json!(feelings);
+            }
+            if let Some(note) = row.get::<Option<String>, _>("note") {
+                let note = health_excerpt(&note, 120);
+                if !note.is_empty() {
+                    record["note"] = json!(note);
+                }
+            }
+            health.insert(row.get("log_date"), record);
         }
     }
     if has_table(&mut *db, "health_xiaomi_days").await? {
@@ -1128,6 +1144,7 @@ async fn ambient(db: &mut SqliteConnection, now: chrono::DateTime<Local>) -> Res
             entry["xiaomiSyncedAt"] = raw["syncedAt"].clone();
         }
     }
+    let meals = recent_health_meals(&mut *db, &since, &day).await?;
     let weather = if has_table(&mut *db, "dashboard_preferences").await? {
         let location: Option<(Option<f64>,Option<f64>,String)> = sqlx::query_as(
             "SELECT latitude,longitude,timezone FROM dashboard_preferences WHERE id=1 AND weather_enabled=1")
@@ -1154,7 +1171,52 @@ async fn ambient(db: &mut SqliteConnection, now: chrono::DateTime<Local>) -> Res
             .take(3).map(|item| json!({"title":item["title"],"summary":item["summary"],"url":item["aihotUrl"]})).collect();
         json!({"daily":daily,"items":items,"fetchedAt":cached["fetchedAt"],"stale":cached["stale"]})
     });
-    Ok(json!({"date":day,"weather":weather,"health":health,"focusSeconds":focus,"aiBrief":brief}))
+    Ok(json!({"date":day,"weather":weather,"health":health,"meals":meals,"focusSeconds":focus,"aiBrief":brief}))
+}
+
+fn health_excerpt(text: &str, limit: usize) -> String {
+    let plain: String = text.chars().take(limit * 4)
+        .map(|character| if character.is_control() { ' ' } else { character })
+        .collect();
+    clip(&plain.split_whitespace().collect::<Vec<_>>().join(" "), limit)
+}
+
+fn health_tags(encoded: Option<String>, allowlist: &[&str]) -> Vec<String> {
+    let value = encoded.map(parse_json).unwrap_or(Value::Null);
+    allowlist.iter().filter(|tag| value.as_array().is_some_and(|values|
+        values.iter().any(|item| item.as_str() == Some(**tag))))
+        .map(|tag| (*tag).into()).collect()
+}
+
+async fn recent_health_meals(db: &mut SqliteConnection, since: &str, today: &str) -> Result<Vec<Value>, String> {
+    if !has_table(db, "health_meals").await? {
+        return Ok(Vec::new());
+    }
+    let has_tags: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('health_meals') WHERE name='structure_tags_json')",
+    ).fetch_one(&mut *db).await.map_err(db_error)?;
+    let tags = if has_tags { "structure_tags_json" } else { "NULL" };
+    let rows = sqlx::query(&format!(
+        "SELECT meal_date,slot,eaten_at,substr(description,1,640) AS description,{tags} AS tags
+         FROM health_meals WHERE meal_date BETWEEN ? AND ? AND length(trim(description))>0
+         AND slot IN ('breakfast','lunch','dinner','snack')
+         ORDER BY meal_date DESC,eaten_at,slot LIMIT 28",
+    )).bind(since).bind(today).fetch_all(&mut *db).await.map_err(db_error)?;
+    Ok(rows.into_iter().filter_map(|row| {
+        let description = health_excerpt(row.get::<&str, _>("description"), 160);
+        if description.is_empty() {
+            return None;
+        }
+        let mut meal = json!({"date":row.get::<String,_>("meal_date"), "slot":row.get::<String,_>("slot"),
+            "eatenAt":row.get::<String,_>("eaten_at"), "description":description});
+        let selected: Option<String> = row.get("tags");
+        if selected.is_some() {
+            meal["structureTags"] = json!(health_tags(selected, &[
+                "碳水为主", "缺绿叶菜", "蛋白偏少", "蛋白充足", "蔬菜充足", "清淡均衡", "晚餐偏晚", "夜宵/偏晚加餐",
+            ]));
+        }
+        Some(meal)
+    }).collect())
 }
 
 const FOLDER_ENTRIES: usize = 60;
@@ -1569,6 +1631,37 @@ mod tests {
     }
 
     #[test]
+    fn ambient_reads_only_recent_health_notes_tags_and_meals() {
+        tauri::async_runtime::block_on(async {
+            let mut db = SqliteConnection::connect(":memory:").await.unwrap();
+            let now = Local.with_ymd_and_hms(2026, 11, 23, 12, 0, 0).unwrap();
+            db.execute("CREATE TABLE health_daily_logs(log_date,steps,sleep_start,sleep_end,sleep_minutes,note,feeling_tags_json);
+                INSERT INTO health_daily_logs VALUES
+                ('2026-11-23',4200,'23:35','07:30',455,'昨晚 赶工','[\"有点困\",\"无关标签\"]'),
+                ('2026-11-17',100,'','',NULL,'','[]'),
+                ('2026-11-16',100,'23:00','07:00',480,'过期数据','[]');
+                CREATE TABLE health_meals(meal_date,slot,eaten_at,description,structure_tags_json);
+                INSERT INTO health_meals VALUES
+                ('2026-11-23','dinner','21:10','米饭土豆丝','[\"晚餐偏晚\",\"蛋白偏少\"]'),
+                ('2026-11-17','lunch','12:30','鸡胸肉西兰花糙米',NULL),
+                ('2026-11-16','lunch','12:15','过期餐食',NULL),
+                ('2026-11-24','lunch','12:30','未来不返回',NULL),
+                ('2026-11-23','snack','','  ',NULL);").await.unwrap();
+            let result = ambient(&mut db, now).await.unwrap();
+            assert_eq!(result["health"]["2026-11-23"]["feelingTags"], json!(["有点困"]));
+            assert_eq!(result["health"]["2026-11-23"]["note"], "昨晚 赶工");
+            assert_eq!(result["health"]["2026-11-23"]["sleepMinutes"], 455);
+            assert!(result["health"]["2026-11-16"].is_null());
+            assert_eq!(result["meals"].as_array().unwrap().len(), 2);
+            assert_eq!(result["meals"][0], json!({"date":"2026-11-23","slot":"dinner",
+                "eatenAt":"21:10","description":"米饭土豆丝","structureTags":["蛋白偏少","晚餐偏晚"]}));
+            assert_eq!(result["meals"][1]["date"], "2026-11-17");
+            assert!(result["meals"][1].get("structureTags").is_none());
+            assert_eq!(health_excerpt("有点困\n\0昨晚赶工", 120), "有点困 昨晚赶工");
+        });
+    }
+
+    #[test]
     fn finance_reminders_are_bounded_and_compatible_with_missing_tables() {
         use sqlx::Connection as _;
         tauri::async_runtime::block_on(async {
@@ -1903,6 +1996,9 @@ mod tests {
             let reading = ambient(&mut connection, Local.with_ymd_and_hms(2026,11,21,12,0,0).unwrap()).await.unwrap();
             assert_eq!(reading["health"]["2026-11-21"]["steps"],100);
             assert!(reading["health"]["2026-11-21"]["sleepMinutes"].is_null());
+            assert!(reading["health"]["2026-11-21"].get("feelingTags").is_none());
+            assert!(reading["health"]["2026-11-21"].get("note").is_none());
+            assert_eq!(reading["meals"], json!([]));
             assert_eq!(reading["focusSeconds"],300);
             assert_eq!(reading["aiBrief"]["stale"],true);
             assert!(reading["weather"].is_null());

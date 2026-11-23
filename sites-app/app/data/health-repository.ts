@@ -6,7 +6,7 @@ import type {
   HealthProfile,
   HealthSex,
 } from "../health-types";
-import { emptyHealthDailyLog, emptyHealthProfile } from "../health-types";
+import { emptyHealthDailyLog, emptyHealthProfile, healthFeelingTags, mealStructureTags } from "../health-types";
 import { MealPhotoRepository } from "./meal-photo-repository";
 import type { XiaomiDayState, XiaomiSnapshot, XiaomiSyncSettings } from "../xiaomi-health";
 import {
@@ -38,6 +38,7 @@ type DailyRow = {
   awake_minutes_known: number;
   sleep_quality: number | null;
   energy_level: number | null;
+  feeling_tags_json: string;
   steps: number | null;
   weight_kg: number | null;
   activity_minutes: number | null;
@@ -52,6 +53,7 @@ type MealRow = {
   slot: HealthMealSlot;
   eaten_at: string;
   description: string;
+  structure_tags_json: string | null;
   updated_at: string;
 };
 
@@ -83,6 +85,7 @@ const migrations = [
     awake_minutes_known INTEGER NOT NULL DEFAULT 0,
     sleep_quality INTEGER,
     energy_level INTEGER,
+    feeling_tags_json TEXT NOT NULL DEFAULT '[]',
     steps INTEGER,
     weight_kg REAL,
     activity_minutes INTEGER,
@@ -96,6 +99,7 @@ const migrations = [
     slot TEXT NOT NULL,
     eaten_at TEXT NOT NULL DEFAULT '',
     description TEXT NOT NULL DEFAULT '',
+    structure_tags_json TEXT,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (meal_date, slot)
   )`,
@@ -127,6 +131,13 @@ export class HealthRepository {
       if (!dailyColumns.has("awake_minutes_known")) {
         await this.database.execute("ALTER TABLE health_daily_logs ADD COLUMN awake_minutes_known INTEGER NOT NULL DEFAULT 0");
         await this.database.execute("UPDATE health_daily_logs SET awake_minutes_known = 1 WHERE awake_minutes > 0");
+      }
+      if (!dailyColumns.has("feeling_tags_json")) {
+        await this.database.execute("ALTER TABLE health_daily_logs ADD COLUMN feeling_tags_json TEXT NOT NULL DEFAULT '[]'");
+      }
+      const mealColumns = await this.database.select<{ name: string }>("PRAGMA table_info(health_meals)");
+      if (!mealColumns.some(({ name }) => name === "structure_tags_json")) {
+        await this.database.execute("ALTER TABLE health_meals ADD COLUMN structure_tags_json TEXT");
       }
     })().catch((error) => {
       this.initialization = null;
@@ -236,6 +247,17 @@ export class HealthRepository {
     return rows.map(rowToMeal);
   }
 
+  async listMealsBetween(from: string, through: string): Promise<HealthMeal[]> {
+    await this.initialize();
+    assertDate(from);
+    assertDate(through);
+    const rows = await this.database.select<MealRow>(
+      "SELECT * FROM health_meals WHERE meal_date BETWEEN ? AND ? ORDER BY meal_date DESC, eaten_at, slot",
+      [from, through],
+    );
+    return rows.map(rowToMeal);
+  }
+
   async saveMeal(meal: HealthMeal): Promise<HealthMeal> {
     await this.initialize();
     const normalized = normalizeMeal(meal, this.clock());
@@ -284,8 +306,8 @@ export function dailyWriteStatement(log: HealthDailyLog): SqliteStatement {
     sql: `INSERT INTO health_daily_logs(
       log_date, sleep_minutes, sleep_start, sleep_end, awake_minutes, awake_minutes_known,
       sleep_quality, energy_level, steps, weight_kg, activity_minutes, activity_note, note,
-      created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      created_at, updated_at, feeling_tags_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(log_date) DO UPDATE SET sleep_minutes = excluded.sleep_minutes,
       sleep_start = excluded.sleep_start,
       sleep_end = excluded.sleep_end, awake_minutes = excluded.awake_minutes,
@@ -293,12 +315,12 @@ export function dailyWriteStatement(log: HealthDailyLog): SqliteStatement {
       sleep_quality = excluded.sleep_quality, energy_level = excluded.energy_level,
       steps = excluded.steps, weight_kg = excluded.weight_kg,
       activity_minutes = excluded.activity_minutes, activity_note = excluded.activity_note,
-      note = excluded.note, updated_at = excluded.updated_at`,
+      note = excluded.note, feeling_tags_json = excluded.feeling_tags_json, updated_at = excluded.updated_at`,
     bindValues: [
       log.date, log.sleepMinutes, log.sleepStart, log.sleepEnd, log.awakeMinutes ?? 0,
       log.awakeMinutes === null ? 0 : 1, log.sleepQuality, log.energyLevel, log.steps,
       log.weightKg, log.activityMinutes, log.activityNote, log.note, log.createdAt,
-      log.updatedAt,
+      log.updatedAt, JSON.stringify(log.feelingTags ?? []),
     ],
   };
 }
@@ -311,6 +333,7 @@ function normalizeMeal(meal: HealthMeal, now: Date): HealthMeal {
     ...meal,
     eatenAt: meal.eatenAt.trim(),
     description: meal.description.trim(),
+    structureTags: meal.structureTags == null ? meal.structureTags : selectedTags(mealStructureTags, meal.structureTags),
     updatedAt: now.toISOString(),
   };
 }
@@ -323,11 +346,13 @@ function mealWriteStatement(meal: HealthMeal): SqliteStatement {
     };
   }
   return {
-    sql: `INSERT INTO health_meals(meal_date, slot, eaten_at, description, updated_at)
-      VALUES (?, ?, ?, ?, ?)
+    sql: `INSERT INTO health_meals(meal_date, slot, eaten_at, description, updated_at, structure_tags_json)
+      VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(meal_date, slot) DO UPDATE SET eaten_at = excluded.eaten_at,
-        description = excluded.description, updated_at = excluded.updated_at`,
-    bindValues: [meal.date, meal.slot, meal.eatenAt, meal.description, meal.updatedAt],
+        description = excluded.description, updated_at = excluded.updated_at,
+        structure_tags_json = CASE WHEN ? THEN excluded.structure_tags_json ELSE health_meals.structure_tags_json END`,
+    bindValues: [meal.date, meal.slot, meal.eatenAt, meal.description, meal.updatedAt,
+      meal.structureTags == null ? null : JSON.stringify(meal.structureTags), meal.structureTags === undefined ? 0 : 1],
   };
 }
 
@@ -365,6 +390,7 @@ export function normalizeDaily(log: HealthDailyLog, now: Date): HealthDailyLog {
     awakeMinutes: nullableNumber(log.awakeMinutes, "夜间清醒时间", 0, 720, true),
     sleepQuality: nullableNumber(log.sleepQuality, "睡眠感受", 1, 5, true),
     energyLevel: nullableNumber(log.energyLevel, "精神状态", 1, 5, true),
+    feelingTags: selectedTags(healthFeelingTags, log.feelingTags),
     steps: nullableNumber(log.steps, "步数", 0, 200_000, true),
     weightKg: nullableNumber(log.weightKg, "体重", 25, 400),
     activityMinutes: nullableNumber(log.activityMinutes, "额外活动时间", 0, 1_440, true),
@@ -424,6 +450,7 @@ function rowToDaily(row: DailyRow): HealthDailyLog {
     awakeMinutes: row.awake_minutes_known ? row.awake_minutes : null,
     sleepQuality: row.sleep_quality,
     energyLevel: row.energy_level,
+    feelingTags: selectedTags(healthFeelingTags, readTags(row.feeling_tags_json)),
     steps: row.steps,
     weightKg: row.weight_kg,
     activityMinutes: row.activity_minutes,
@@ -435,5 +462,18 @@ function rowToDaily(row: DailyRow): HealthDailyLog {
 }
 
 function rowToMeal(row: MealRow): HealthMeal {
-  return { date: row.meal_date, slot: row.slot, eatenAt: row.eaten_at, description: row.description, updatedAt: row.updated_at };
+  return {
+    date: row.meal_date, slot: row.slot, eatenAt: row.eaten_at, description: row.description,
+    structureTags: row.structure_tags_json == null ? null : selectedTags(mealStructureTags, readTags(row.structure_tags_json)),
+    updatedAt: row.updated_at,
+  };
+}
+
+function selectedTags<T extends string>(allowed: readonly T[], input: unknown): T[] {
+  return Array.isArray(input) ? allowed.filter((tag) => input.includes(tag)) : [];
+}
+
+function readTags(value: string) {
+  try { return JSON.parse(value) as unknown; }
+  catch { return null; }
 }

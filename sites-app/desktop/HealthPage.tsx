@@ -5,7 +5,6 @@ import { resolveAvailableDeepSeekModel } from "../app/ai-model-settings";
 import { saveHealthDay, type HealthRepository } from "../app/data/health-repository";
 import {
   analyzeHealthDay,
-  bmiBandLabel,
   buildHealthAiInput,
   calculateSleepMinutes,
   calculateBmi,
@@ -13,18 +12,16 @@ import {
   formatSleepDuration,
   formatSleepDurationEntry,
   parseSleepDurationEntry,
-  resolveSleepMinutes,
   updateSleepClock,
   validateHealthAiAdviceContent,
 } from "../app/health-helpers";
 import {
   emptyHealthDailyLog,
   emptyHealthProfile,
-  healthMealSlots,
+  healthFeelingTags,
   type HealthAiReport,
   type HealthDailyLog,
   type HealthMeal,
-  type HealthMealSlot,
   type HealthProfile,
 } from "../app/health-types";
 import { MarkdownDocument } from "./MarkdownDocument";
@@ -33,19 +30,14 @@ import { SelectMenu } from "./DesktopControls";
 import { desktopApi } from "./integrationApi";
 import { XiaomiHealthPanel } from "./XiaomiHealthPanel";
 import { MealPhotoPanel } from "./MealPhotoPanel";
+import { HealthMealEntry, draftsToMeals, mealsToDrafts, type MealDrafts } from "./HealthMealEntry";
+import { HealthTrends } from "./HealthWeeklySummaryCard";
+import { healthDaysAgo } from "../app/health-diet-structure";
+import { errorMessage } from "../app/data/error-message";
 import { pauseXiaomiForEditing, XIAOMI_BUSY_EVENT, XIAOMI_SYNC_EVENT, xiaomiSyncBusy } from "./xiaomi-sync";
 import type { XiaomiDayState } from "../app/xiaomi-health";
 
 type HealthTab = "today" | "trends" | "profile";
-
-type MealDraft = Record<HealthMealSlot, { eatenAt: string; description: string }>;
-
-const emptyMealDraft: MealDraft = {
-  breakfast: { eatenAt: "", description: "" },
-  lunch: { eatenAt: "", description: "" },
-  dinner: { eatenAt: "", description: "" },
-  snack: { eatenAt: "", description: "" },
-};
 
 export function HealthPage({
   repository,
@@ -64,20 +56,24 @@ export function HealthPage({
   const [selectedDate, setSelectedDate] = useState(today);
   const [profile, setProfile] = useState<HealthProfile>(() => structuredClone(emptyHealthProfile));
   const [daily, setDaily] = useState<HealthDailyLog>(() => emptyHealthDailyLog(today));
-  const [mealDrafts, setMealDrafts] = useState<MealDraft>(() => structuredClone(emptyMealDraft));
+  const [mealDrafts, setMealDrafts] = useState(() => mealsToDrafts([]));
   const [recentLogs, setRecentLogs] = useState<HealthDailyLog[]>([]);
+  const [recentMeals, setRecentMeals] = useState<HealthMeal[]>([]);
+  const historyStart = healthDaysAgo(today, 27);
   const [report, setReport] = useState<HealthAiReport | null>(null);
   const [loading, setLoading] = useState(true);
-  const [savedSignature, setSavedSignature] = useState("");
+  const [saved, setSaved] = useState<{ daily: HealthDailyLog; meals: MealDrafts } | null>(null);
   const [syncRevision, setSyncRevision] = useState(0);
   const [xiaomiDay, setXiaomiDay] = useState<XiaomiDayState | null>(null);
   const [sourceBusy, setSourceBusy] = useState(xiaomiSyncBusy);
   const [photoSaving, setPhotoSaving] = useState(false);
-  const dirty = !loading && savedSignature !== JSON.stringify([daily, mealDrafts]);
+  const [saving, setSaving] = useState(false);
+  const dirty = !loading && saved !== null &&
+    (JSON.stringify(saved.daily) !== JSON.stringify(daily) || JSON.stringify(saved.meals) !== JSON.stringify(mealDrafts));
   useEffect(() => {
-    pauseXiaomiForEditing(dirty);
+    pauseXiaomiForEditing(dirty || photoSaving || saving);
     return () => pauseXiaomiForEditing(false);
-  }, [dirty]);
+  }, [dirty, photoSaving, saving]);
   useEffect(() => {
     const reload = () => setSyncRevision(value => value + 1);
     const updateBusy = () => setSourceBusy(xiaomiSyncBusy());
@@ -85,7 +81,6 @@ export function HealthPage({
     window.addEventListener(XIAOMI_BUSY_EVENT, updateBusy);
     return () => { window.removeEventListener(XIAOMI_SYNC_EVENT, reload); window.removeEventListener(XIAOMI_BUSY_EVENT, updateBusy); };
   }, []);
-  const [saving, setSaving] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
   const [aiStage, setAiStage] = useState("");
   const [mealAdviceOpen, setMealAdviceOpen] = useState(false);
@@ -103,16 +98,19 @@ export function HealthPage({
       repository.getProfile(),
       repository.getDaily(selectedDate),
       repository.listMeals(selectedDate),
-      repository.listDaily("", 28),
+      repository.listDaily(historyStart, 28),
+      repository.listMealsBetween(historyStart, today),
       repository.getReport(selectedDate),
       desktopApi.secrets.status("deepseek_api_key").catch(() => false),
       repository.getXiaomiDay(selectedDate),
-    ]).then(([nextProfile, nextDaily, meals, logs, nextReport, keyAvailable, source]) => {
+    ]).then(([nextProfile, nextDaily, meals, logs, historyMeals, nextReport, keyAvailable, source]) => {
       if (!active) return;
       setProfile(nextProfile);
       setDaily(nextDaily);
-      setMealDrafts(mealsToDrafts(meals));
-      setSavedSignature(JSON.stringify([nextDaily, mealsToDrafts(meals)]));
+      const drafts = mealsToDrafts(meals);
+      setMealDrafts(drafts);
+      setSaved({ daily: nextDaily, meals: drafts });
+      setRecentMeals(historyMeals);
       setXiaomiDay(source);
       setRecentLogs(logs);
       setReport(nextReport);
@@ -123,12 +121,11 @@ export function HealthPage({
       if (active) setLoading(false);
     });
     return () => { active = false; };
-  }, [onNotice, repository, selectedDate, syncRevision]);
+  }, [historyStart, onNotice, repository, selectedDate, syncRevision, today]);
 
   const meals = useMemo(() => draftsToMeals(selectedDate, mealDrafts), [mealDrafts, selectedDate]);
   const analysis = useMemo(() => analyzeHealthDay(profile, daily, meals), [daily, meals, profile]);
   const sleepEstimate = calculateSleepMinutes(daily.sleepStart, daily.sleepEnd, daily.awakeMinutes);
-  const trend = useMemo(() => summarizeRecent(recentLogs, today), [recentLogs, today]);
   const profileBmi = calculateBmi(profile.currentWeightKg, profile.heightCm);
   const targetBmi = calculateBmi(profile.targetWeightKg, profile.heightCm);
 
@@ -136,11 +133,16 @@ export function HealthPage({
     event?.preventDefault();
     setSaving(true);
     try {
-      const { daily: savedDaily } = await saveHealthDay(repository, daily, meals);
+      const { daily: savedDaily, meals: savedMeals } = await saveHealthDay(repository, daily, meals);
+      const drafts = mealsToDrafts(savedMeals);
       setDaily(savedDaily);
-      setSavedSignature(JSON.stringify([savedDaily, mealDrafts]));
-      const refreshed = await repository.listDaily("", 28);
-      setRecentLogs(refreshed);
+      setMealDrafts(drafts);
+      setSaved({ daily: savedDaily, meals: drafts });
+      if (savedDaily.date >= historyStart && savedDaily.date <= today) {
+        setRecentLogs((logs) => [savedDaily, ...logs.filter((log) => log.date !== savedDaily.date)]
+          .sort((a, b) => b.date.localeCompare(a.date)));
+      }
+      updateMealHistory(savedDaily.date, savedMeals);
       onChanged();
       onNotice(`${selectedDate} 的健康记录已保存。`);
       return savedDaily;
@@ -149,6 +151,39 @@ export function HealthPage({
       return null;
     } finally {
       setSaving(false);
+    }
+  }
+
+  function updateMealHistory(date: string, entries: HealthMeal[]) {
+    if (date < historyStart || date > today) return;
+    setRecentMeals((history) => [...history.filter((meal) => meal.date !== date), ...entries]);
+  }
+
+  async function recordMeal(entry: HealthMeal) {
+    setPhotoSaving(true);
+    try {
+      const current = mealDrafts[entry.slot];
+      const description = current.description.trim();
+      const text = description.split("\n").includes(entry.description) ? description :
+        [description, entry.description].filter(Boolean).join("\n");
+      if (text.length > 4000) throw new Error("这餐已记录较多内容，请先精简后再追加。");
+      const stored = await repository.saveMeal({
+        ...entry, description: text, eatenAt: current.eatenAt || entry.eatenAt, structureTags: current.structureTags,
+      });
+      const draft = mealsToDrafts([stored])[entry.slot];
+      setMealDrafts((value) => ({ ...value, [entry.slot]: draft }));
+      setSaved((value) => value && { ...value, meals: { ...value.meals, [entry.slot]: draft } });
+      if (entry.date >= historyStart && entry.date <= today) {
+        setRecentMeals((history) => [...history.filter((meal) => meal.date !== entry.date || meal.slot !== entry.slot), stored]);
+      }
+      onChanged();
+      onNotice("这餐已记下。");
+      return true;
+    } catch (error) {
+      onNotice(errorMessage(error, "餐食保存失败"));
+      return false;
+    } finally {
+      setPhotoSaving(false);
     }
   }
 
@@ -233,17 +268,17 @@ export function HealthPage({
         <div>
           <span>生活方式记录</span>
           <h1>健康</h1>
-          <p>用少量手动记录看清睡眠、活动与饮食节奏，不替代专业医疗判断。</p>
+          <p>手环记录睡眠和步数。想补充体感或餐食时，留一句就好。</p>
         </div>
         <ThemeSticker section="health" placement="health-hero" />
         <nav aria-label="健康页面">
           <button className={tab === "today" ? "active" : ""} onClick={() => setTab("today")}>今日记录</button>
           <button className={tab === "trends" ? "active" : ""} onClick={() => setTab("trends")}>近期趋势</button>
-          <button className={tab === "profile" ? "active" : ""} onClick={() => setTab("profile")}>我的档案</button>
+          <button className={tab === "profile" ? "active" : ""} onClick={() => setTab("profile")}>个人档案</button>
         </nav>
       </header>
 
-      <XiaomiHealthPanel repository={repository} date={selectedDate} daily={daily} dirty={dirty} onChanged={onChanged} onNotice={onNotice} />
+      <XiaomiHealthPanel repository={repository} date={selectedDate} daily={daily} dirty={dirty || saving || photoSaving} onChanged={onChanged} onNotice={onNotice} />
 
       {tab === "today" && <>
         <div className="health-date-row">
@@ -251,49 +286,48 @@ export function HealthPage({
           <span>{selectedDate === today ? "今天" : "历史记录"} · 可手动记录或从小米同步</span>
         </div>
 
-        <form className="health-layout" inert={sourceBusy || photoSaving} aria-busy={sourceBusy || photoSaving} onSubmit={(event) => void saveDay(event)}>
+        <form className="health-layout" inert={sourceBusy || photoSaving || saving} aria-busy={sourceBusy || photoSaving || saving} onSubmit={(event) => void saveDay(event)}>
           <div className="health-entry-column">
             <section className="health-card">
-              <CardTitle eyebrow="01" title="睡眠与状态" subtitle="填写入睡和起床时间后自动估算时长，也可以手动修正" />
+              <CardTitle eyebrow="01" title="睡眠与步数" subtitle="连接小米后自动填入，需要时可手动修正" />
               <div className="health-field-grid four">
                 <SleepDurationField value={daily.sleepMinutes} onChange={(value) => setDaily({ ...daily, sleepMinutes: value })} />
                 <NumberOrTimeField label="入睡" type="time" value={daily.sleepStart} onChange={(value) => setDaily((current) => updateSleepClock(current, "sleepStart", value))} />
                 <NumberOrTimeField label="起床" type="time" value={daily.sleepEnd} onChange={(value) => setDaily((current) => updateSleepClock(current, "sleepEnd", value))} />
-                <NumberField label="睡眠感受" suffix="/ 5" value={daily.sleepQuality} min={1} max={5} onChange={(value) => setDaily({ ...daily, sleepQuality: value })} />
+                <NumberField label="步数" suffix="步" value={daily.steps} min={0} max={200000} onChange={(value) => setDaily({ ...daily, steps: value })} />
               </div>
               <p className="health-inline-result">当前采用：<strong>{formatSleepDuration(analysis.sleepMinutes)}</strong><span>{xiaomiDay?.latest.sleep && !xiaomiDay.sleepLocked && daily.sleepMinutes !== null && daily.sleepMinutes === xiaomiDay.latest.sleep.sleepMinutes ? "小米报告的睡眠时长" : sleepEstimate !== null && daily.sleepMinutes === sleepEstimate ? "由起止时间估算；夜间清醒不一定能反映在内" : daily.sleepMinutes !== null ? "手动修正的时长" : sleepEstimate !== null ? "由起止时间估算" : ""}</span></p>
             </section>
 
             <section className="health-card">
-              <CardTitle eyebrow="02" title="活动与体重" subtitle="这里只记结果，不代替专业运动软件" />
-              <div className="health-field-grid four">
-                <NumberField label="今天步数" suffix="步" value={daily.steps} min={0} max={200000} onChange={(value) => setDaily({ ...daily, steps: value })} />
-                <NumberField label="额外活动" suffix="分钟" value={daily.activityMinutes} min={0} max={1440} onChange={(value) => setDaily({ ...daily, activityMinutes: value })} />
-                <NumberField label="今日体重" suffix="kg" value={daily.weightKg} min={25} max={400} step={0.1} onChange={(value) => setDaily({ ...daily, weightKg: value })} />
-                <NumberField label="精神状态" suffix="/ 5" value={daily.energyLevel} min={1} max={5} onChange={(value) => setDaily({ ...daily, energyLevel: value })} />
+              <CardTitle eyebrow="02" title="今天感觉如何" subtitle="体感与备注都可留空" />
+              <div className="health-tags" role="group" aria-label="可选体感标签">
+                {healthFeelingTags.map((tag) => <Button key={tag} type="button" size="small"
+                  variant={daily.feelingTags.includes(tag) ? "primary" : "quiet"} aria-pressed={daily.feelingTags.includes(tag)} onClick={() => setDaily((current) => ({
+                    ...current, feelingTags: current.feelingTags.includes(tag)
+                      ? current.feelingTags.filter((item) => item !== tag) : [...current.feelingTags, tag],
+                  }))}>{tag}</Button>)}
               </div>
-              <label className="health-wide-field"><span>补充活动（可选）</span><input value={daily.activityNote} onChange={(event) => setDaily({ ...daily, activityNote: event.target.value })} placeholder="例如：晚饭后散步 20 分钟" /></label>
+              <label className="health-wide-field"><span>随手备注</span>
+                <textarea className="health-note" rows={2} value={daily.note}
+                  onChange={(event) => setDaily({ ...daily, note: event.target.value })} placeholder="例如：昨晚赶工，早上有点困" />
+              </label>
             </section>
 
             <section className="health-card">
-              <CardTitle eyebrow="03" title="今天吃了什么" subtitle="可手写，也可上传照片生成可编辑的餐食草稿" />
-              <MealPhotoPanel repository={repository.mealPhotos} date={selectedDate} dirty={dirty} hasKey={hasDeepSeekKey} onSaving={setPhotoSaving} onConfirmed={async () => {
-                const next = mealsToDrafts(await repository.listMeals(selectedDate));
-                if (selectedDateRef.current !== selectedDate) { onChanged(); return; }
-                setMealDrafts(next); setSavedSignature(JSON.stringify([daily, next])); onChanged();
-              }} />
-              <div className="health-meal-list">
-                {healthMealSlots.map((slot) => <div className="health-meal-row" key={slot.value}>
-                  <strong>{slot.label}</strong>
-                  <input type="time" aria-label={`${slot.label}时间`} value={mealDrafts[slot.value].eatenAt} onChange={(event) => updateMeal(slot.value, "eatenAt", event.target.value, setMealDrafts)} />
-                  <textarea rows={2} aria-label={`${slot.label}餐食记录`} value={mealDrafts[slot.value].description} onChange={(event) => updateMeal(slot.value, "description", event.target.value, setMealDrafts)} placeholder={mealPlaceholder(slot.value)} />
-                </div>)}
-              </div>
-            </section>
-
-            <section className="health-card">
-              <CardTitle eyebrow="04" title="补充说明" subtitle="只写会影响今天判断的情况" />
-              <textarea className="health-note" rows={3} value={daily.note} onChange={(event) => setDaily({ ...daily, note: event.target.value })} placeholder="例如：今天感冒、熬夜赶工、食欲明显变化……" />
+              <CardTitle eyebrow="03" title="今天吃了什么" subtitle="一句话就能记下。结构标签按食物线索粗估，可随手修正。" />
+              <HealthMealEntry key={selectedDate} date={selectedDate} meals={meals} setDrafts={setMealDrafts} onRecord={recordMeal} />
+              <MealPhotoPanel repository={repository.mealPhotos} date={selectedDate} dirty={dirty} hasKey={hasDeepSeekKey}
+                onSaving={setPhotoSaving} onConfirmed={async () => {
+                  const entries = await repository.listMeals(selectedDate);
+                  updateMealHistory(selectedDate, entries);
+                  if (selectedDateRef.current === selectedDate) {
+                    const drafts = mealsToDrafts(entries);
+                    setMealDrafts(drafts);
+                    setSaved({ daily, meals: drafts });
+                  }
+                  onChanged();
+                }} />
             </section>
 
             <Button variant="primary" className="health-save" type="submit" disabled={saving}>{saving ? "正在保存…" : "保存当天记录"}</Button>
@@ -306,7 +340,6 @@ export function HealthPage({
                 <Metric label="睡眠" value={formatSleepDuration(analysis.sleepMinutes)} />
                 <Metric label="步数" value={daily.steps === null ? "未记录" : daily.steps.toLocaleString("zh-CN")} />
                 <Metric label="餐食" value={`${analysis.recordedMealCount} 项`} />
-                <Metric label="BMI" value={analysis.bmi === null ? "待补充" : `${analysis.bmi} · ${bmiBandLabel(analysis.bmiBand)}`} />
               </div>
               <ul className="health-observations">{analysis.observations.map((item) => <li key={item}>{item}</li>)}</ul>
               <div className="health-advice-disclosure">
@@ -314,7 +347,6 @@ export function HealthPage({
                 <Button variant="secondary" size="small" type="button" aria-expanded={mealAdviceOpen} onClick={() => setMealAdviceOpen((value) => !value)}>{mealAdviceOpen ? "收起" : "查看"}</Button>
               </div>
               {mealAdviceOpen && <div className="health-next-meal">{analysis.nextMealSuggestions.map((item) => <p key={item}>{item}</p>)}</div>}
-              <p className="health-rule-note">基础规则采用中国成年人 BMI、7—8 小时睡眠与每日 6000—10000 步的公共健康参考，仅用于生活方式提示。</p>
             </section>
 
             <section className="health-card health-ai-launcher">
@@ -335,27 +367,10 @@ export function HealthPage({
         </form>
       </>}
 
-      {tab === "trends" && <div className="health-trends">
-        <section className="health-trend-overview">
-          <Metric label="近 7 天平均睡眠" value={trend.averageSleep === null ? "记录不足" : formatSleepDuration(trend.averageSleep)} />
-          <Metric label="近 7 天平均步数" value={trend.averageSteps === null ? "记录不足" : `${trend.averageSteps.toLocaleString("zh-CN")} 步`} />
-          <Metric label="近 28 天记录" value={`${recentLogs.length} 天`} />
-          <Metric label="最近体重" value={trend.latestWeight === null ? "未记录" : `${trend.latestWeight} kg`} />
-        </section>
-        <section className="health-card health-history-card">
-          <CardTitle eyebrow="近 28 天" title="记录趋势" subtitle="先看稳定变化，不评价单日波动" />
-          {recentLogs.length ? <div className="health-history-table">
-            <header><span>日期</span><span>睡眠</span><span>步数</span><span>体重</span><span>精神</span></header>
-            {recentLogs.map((item) => <button key={item.date} onClick={() => { selectDate(item.date); setTab("today"); }}>
-              <strong>{item.date}</strong>
-              <span>{formatSleepDuration(resolveSleepMinutes(item))}</span>
-              <span>{item.steps === null ? "—" : item.steps.toLocaleString("zh-CN")}</span>
-              <span>{item.weightKg === null ? "—" : `${item.weightKg} kg`}</span>
-              <span>{item.energyLevel === null ? "—" : `${item.energyLevel} / 5`}</span>
-            </button>)}
-          </div> : <div className="health-empty">保存第一天记录后，这里会逐渐形成趋势。</div>}
-        </section>
-      </div>}
+      {tab === "trends" && <HealthTrends today={today} logs={recentLogs} meals={recentMeals} onDate={(date) => {
+        selectDate(date);
+        setTab("today");
+      }} />}
 
       {tab === "profile" && <form className="health-profile" onSubmit={(event) => void saveProfile(event)}>
         <section className="health-card">
@@ -462,47 +477,6 @@ function SleepDurationField({ value, onChange }: { value: number | null; onChang
 
 function NumberOrTimeField({ label, type, value, onChange }: { label: string; type: "time"; value: string; onChange: (value: string) => void }) {
   return <label><span>{label}</span><input type={type} value={value} onChange={(event) => onChange(event.currentTarget.value)} /></label>;
-}
-
-function updateMeal(slot: HealthMealSlot, field: "eatenAt" | "description", value: string, setDrafts: React.Dispatch<React.SetStateAction<MealDraft>>) {
-  setDrafts((current) => ({ ...current, [slot]: { ...current[slot], [field]: value } }));
-}
-
-function mealsToDrafts(meals: HealthMeal[]) {
-  const drafts = structuredClone(emptyMealDraft);
-  meals.forEach((meal) => { drafts[meal.slot] = { eatenAt: meal.eatenAt, description: meal.description }; });
-  return drafts;
-}
-
-function draftsToMeals(date: string, drafts: MealDraft): HealthMeal[] {
-  return healthMealSlots.map(({ value }) => ({ date, slot: value, eatenAt: drafts[value].eatenAt, description: drafts[value].description, updatedAt: "" }));
-}
-
-function mealPlaceholder(slot: HealthMealSlot) {
-  if (slot === "breakfast") return "例如：燕麦牛奶、煮鸡蛋";
-  if (slot === "lunch") return "例如：米饭、番茄炒蛋、清炒青菜";
-  if (slot === "dinner") return "例如：杂粮饭、清蒸鱼、西兰花";
-  return "例如：苹果、酸奶；没有可留空";
-}
-
-function summarizeRecent(logs: HealthDailyLog[], today: string) {
-  const sevenDaysAgo = shiftDate(today, -6);
-  const recent = logs.filter((item) => item.date >= sevenDaysAgo && item.date <= today);
-  const sleep = recent.map(resolveSleepMinutes).filter((value): value is number => value !== null);
-  const steps = recent.map((item) => item.steps).filter((value): value is number => value !== null);
-  const latestWeight = logs.find((item) => item.weightKg !== null)?.weightKg ?? null;
-  return {
-    averageSleep: sleep.length ? Math.round(sleep.reduce((sum, value) => sum + value, 0) / sleep.length) : null,
-    averageSteps: steps.length ? Math.round(steps.reduce((sum, value) => sum + value, 0) / steps.length) : null,
-    latestWeight,
-  };
-}
-
-function shiftDate(date: string, days: number) {
-  const [year, month, day] = date.split("-").map(Number);
-  const value = new Date(year, month - 1, day);
-  value.setDate(value.getDate() + days);
-  return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, "0")}-${String(value.getDate()).padStart(2, "0")}`;
 }
 
 function formatReportTime(value: string) {
