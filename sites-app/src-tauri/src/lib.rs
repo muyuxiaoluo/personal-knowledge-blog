@@ -15,6 +15,8 @@ mod asaba;
 #[cfg(desktop)]
 mod asaba_agent;
 #[cfg(desktop)]
+mod asaba_media;
+#[cfg(desktop)]
 mod asaba_profile;
 #[cfg(desktop)]
 mod asaba_tools;
@@ -27,7 +29,6 @@ mod backup;
 #[cfg(desktop)]
 mod companion;
 #[cfg(windows)]
-#[allow(dead_code, reason = "retained for Wave 4 on-demand capture")]
 mod companion_capture;
 #[cfg(desktop)]
 mod companion_codex;
@@ -452,6 +453,7 @@ pub fn run() {
                 asaba::start(app.handle().clone());
                 companion_worker::recover(app.handle().clone());
                 companion::register_voice_shortcut(app.handle());
+                asaba_media::register_capture_shortcut(app.handle());
             }
             Ok(())
         })
@@ -477,6 +479,9 @@ pub fn run() {
             companion::asaba_recap,
             companion::asaba_cancel_recap,
             asaba::asaba_observation,
+            asaba::asaba_window_timeline,
+            asaba::asaba_set_window_timeline,
+            asaba_media::asaba_capture_active_screen,
             asaba::asaba_activity,
             asaba::asaba_shot,
             asaba::asaba_restore_source,

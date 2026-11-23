@@ -22,6 +22,26 @@ pub(super) struct Frame {
 }
 
 impl Frame {
+    pub fn thumbnail_png(&self) -> std::result::Result<Vec<u8>, String> {
+        let scale = self.width.max(self.height).max(160);
+        let width = (self.width * 160 / scale).max(1);
+        let height = (self.height * 160 / scale).max(1);
+        let mut pixels = Vec::with_capacity((width * height * 3) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let offset =
+                    ((y * self.height / height * self.width + x * self.width / width) * 3) as usize;
+                pixels.extend_from_slice(&self.pixels[offset..offset + 3]);
+            }
+        }
+        Frame {
+            width,
+            height,
+            pixels,
+        }
+        .png()
+    }
+
     pub fn png(&self) -> std::result::Result<Vec<u8>, String> {
         let mut bytes = Vec::new();
         let mut encoder = png::Encoder::new(&mut bytes, self.width, self.height);
@@ -102,9 +122,9 @@ pub(super) fn capture(window: usize) -> Result<Frame> {
         if source_w == 0 || source_h == 0 {
             return Err(unavailable());
         }
-        let scale = source_w.max(source_h).max(768);
-        let width = (source_w * 768 / scale).max(1);
-        let height = (source_h * 768 / scale).max(1);
+        let scale = source_w.max(source_h).max(1152);
+        let width = (source_w * 1152 / scale).max(1);
+        let height = (source_h * 1152 / scale).max(1);
         desc.Usage = D3D11_USAGE_STAGING;
         desc.BindFlags = 0;
         desc.MiscFlags = 0;

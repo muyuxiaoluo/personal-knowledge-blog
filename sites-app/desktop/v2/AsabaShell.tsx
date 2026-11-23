@@ -1,8 +1,7 @@
 import "../styles/asaba-shell.css";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import asabaAvatar from "../asaba.webp";
 import { rainVerdict } from "../../app/dashboard-helpers";
 import type { AiBriefSnapshot, WeatherSnapshot } from "../../app/dashboard-types";
@@ -27,6 +26,9 @@ import { formatBalanceAmount, useAsabaProvider } from "./useAsabaProvider";
 import { useAsabaPetVisibility } from "./useAsabaPetVisibility";
 import { AsabaActionCardView } from "./AsabaActionCardView";
 import { useAsabaAgent, type AgentMood } from "./useAsabaAgent";
+import { AsabaComposer } from "./AsabaComposer";
+import { useAsabaComposerMedia, type ScreenDraft } from "./useAsabaComposerMedia";
+const AsabaTimelineCard = lazy(() => import("./AsabaTimelineCard"));
 
 const AiMarkdown = lazy(async () => ({ default: (await import("../AiMarkdown")).AiMarkdown }));
 
@@ -51,6 +53,8 @@ export type AsabaShellProps = {
   dataRevision: number;
   backingUp: boolean;
   dataSafetySettings: ReactNode;
+  screenDraft: ScreenDraft | null;
+  onScreenDraftHandled: () => void;
   onRepositoryChange?: () => void;
   onSaveQuickLinks: (links: QuickLink[]) => Promise<void>;
   onCreateBackup: () => void;
@@ -88,11 +92,6 @@ const STARTER_PROMPTS = [
   { label: "🧦 寝室实用好物降噪筛选", text: "最近天气变冷，在寝室坐着脚有点冷，帮我筛选几个限功率又安静的靠谱方案。" },
 ];
 
-function fileNameOf(filePath: string) {
-  const parts = filePath.split(/[\\/]/);
-  return parts[parts.length - 1] || filePath;
-}
-
 export function AsabaShell({
   articleRepository,
   attachmentRepository,
@@ -105,6 +104,8 @@ export function AsabaShell({
   dataRevision,
   backingUp,
   dataSafetySettings,
+  screenDraft,
+  onScreenDraftHandled,
   onRepositoryChange,
   onSaveQuickLinks,
   onCreateBackup,
@@ -126,7 +127,6 @@ export function AsabaShell({
 
   // Hub composer state
   const [input, setInput] = useState("");
-  const [attachments, setAttachments] = useState<string[]>([]);
   const [listening, setListening] = useState(false);
 
   // Projects view state
@@ -360,43 +360,30 @@ export function AsabaShell({
     setPatLine(next);
   }
 
+  const media = useAsabaComposerMedia(activeNavTab === "hub", agent.busy, setNotice);
+  const { receiveScreen } = media;
+  useEffect(() => {
+    if (!screenDraft) return;
+    setLifeView(null);
+    setActiveTab("hub");
+    receiveScreen(screenDraft);
+    onScreenDraftHandled();
+  }, [screenDraft, receiveScreen, onScreenDraftHandled]);
+
   async function handleSend(customText?: string) {
     const text = (customText ?? input).trim();
-    if (!text || agent.busy) return;
-    if (!customText) setInput("");
-    const filesToSend = customText ? [] : attachments;
-    if (!customText) setAttachments([]);
+    if (!text || agent.busy || (!customText && media.capturing)) return;
+    const files = customText ? [] : media.files;
+    if (!customText) {
+      setInput("");
+      media.clear();
+    }
     setTab("hub");
     setPatLine("");
-    const ok = await agent.send(text, filesToSend);
+    const ok = await agent.send(text, files.map((file) => file.path));
     if (!ok && !customText) {
       setInput(text);
-      setAttachments(filesToSend);
-    }
-  }
-
-  function handleComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.key === "Enter" && !event.shiftKey) {
-      event.preventDefault();
-      void handleSend();
-    }
-  }
-
-  async function handlePickAttachment() {
-    try {
-      const picked = await openDialog({
-        multiple: true,
-        title: "选择要给浅羽阅读的文档或代码文件",
-        filters: [
-          { name: "文档与代码", extensions: ["md", "txt", "docx", "json", "ts", "tsx", "rs", "py", "js", "log", "csv"] },
-          { name: "所有文件", extensions: ["*"] },
-        ],
-      });
-      if (!picked) return;
-      const list = Array.isArray(picked) ? picked : [picked];
-      setAttachments((current) => Array.from(new Set([...current, ...list])).slice(0, 5));
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : "无法打开文件选择器");
+      media.restore(files);
     }
   }
 
@@ -651,7 +638,7 @@ export function AsabaShell({
 
         {/* TAB 1: CONVERSATION HUB */}
         {!lifeView && tab === "hub" && (
-          <section className="asaba-v2-hub">
+          <section className="asaba-v2-hub" ref={media.target}>
             <header className="asaba-v2-page-head">
               <div>
                 <h1>今天想让我帮你过滤或推进什么？</h1>
@@ -767,53 +754,8 @@ export function AsabaShell({
               <div ref={streamEndRef} />
             </div>
 
-            {/* Unified Multimodal Composer */}
-            <div className="asaba-v2-composer-wrap">
-              {attachments.length > 0 && (
-                <div className="asaba-v2-attachment-bar">
-                  {attachments.map((filePath) => (
-                    <span key={filePath} className="asaba-v2-attachment-chip">
-                      <span>📄 {fileNameOf(filePath)}</span>
-                      <Button
-                        size="small"
-                        variant="ghost"
-                        iconOnly
-                        aria-label={`移除 ${fileNameOf(filePath)}`}
-                        onClick={() => setAttachments((cur) => cur.filter((item) => item !== filePath))}
-                      >
-                        ×
-                      </Button>
-                    </span>
-                  ))}
-                </div>
-              )}
-              <div className="asaba-v2-composer">
-                <Button size="small" variant="ghost" disabled={agent.busy} onClick={() => void handlePickAttachment()}>
-                  📎 附件
-                </Button>
-                <textarea
-                  rows={1}
-                  className="asaba-v2-input"
-                  value={input}
-                  disabled={agent.busy}
-                  onChange={(e) => setInput(e.target.value)}
-                  onKeyDown={handleComposerKeyDown}
-                  placeholder="丢一句模糊想法、附一份论文或报错日志给浅羽…（Enter 发送，Shift+Enter 换行）"
-                />
-                <Button size="small" variant={listening ? "primary" : "ghost"} disabled={agent.busy} onClick={() => void handleVoiceToggle()}>
-                  {listening ? "⏹ 停止听写" : "🎙 语音"}
-                </Button>
-                {agent.busy ? (
-                  <Button size="small" variant="secondary" onClick={() => void agent.cancel()}>
-                    停止
-                  </Button>
-                ) : (
-                  <Button size="small" variant="primary" disabled={!input.trim()} onClick={() => void handleSend()}>
-                    发送
-                  </Button>
-                )}
-              </div>
-            </div>
+            <AsabaComposer media={media} busy={agent.busy} listening={listening} input={input} onInput={setInput}
+              onSend={() => void handleSend()} onCancel={() => void agent.cancel()} onVoice={() => void handleVoiceToggle()} />
           </section>
         )}
 
@@ -1029,6 +971,7 @@ export function AsabaShell({
                     </Button>
                   </div>
                   {dataSafetySettings}
+                  <Suspense fallback={null}><AsabaTimelineCard /></Suspense>
                 </article>
               </div>
             </div>

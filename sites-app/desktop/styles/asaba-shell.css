@@ -871,6 +871,84 @@
     gap: 8px;
   }
 
+  .asaba-v2-composer-drop {
+    outline: 2px dashed var(--v2-accent);
+    outline-offset: 5px;
+    border-radius: 18px;
+    background: var(--v2-accent-soft);
+  }
+
+  .asaba-v2-composer-drop-label {
+    align-self: center;
+    padding: 2px 8px;
+    color: var(--v2-accent-ink);
+    font-size: 12px;
+  }
+
+  .asaba-v2-attachment-chip {
+    max-width: min(100%, 290px);
+    min-width: 0;
+  }
+
+  .asaba-v2-attachment-chip > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .asaba-v2-attachment-chip img {
+    width: 42px;
+    height: 28px;
+    border-radius: 5px;
+    object-fit: contain;
+  }
+
+  .asaba-v2-timeline details summary {
+    cursor: pointer;
+    color: var(--v2-accent-ink);
+    font-size: 12px;
+  }
+
+  .asaba-v2-timeline-body {
+    display: grid;
+    gap: 9px;
+    max-height: 250px;
+    overflow-y: auto;
+    margin-top: 12px;
+  }
+
+  .asaba-v2-timeline-total {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 3px 10px;
+    font-size: 12px;
+  }
+
+  .asaba-v2-timeline-total progress {
+    grid-column: 1 / -1;
+    width: 100%;
+    height: 6px;
+    accent-color: var(--v2-accent);
+  }
+
+  .asaba-v2-timeline-body ol {
+    display: grid;
+    gap: 6px;
+    margin: 6px 0 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .asaba-v2-timeline-body li {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 8px;
+    font-size: 12px;
+    overflow-wrap: anywhere;
+  }
+
+  .asaba-v2-timeline-body time { color: var(--v2-muted); }
+
   .asaba-v2-attachment-bar {
     display: flex;
     flex-wrap: wrap;

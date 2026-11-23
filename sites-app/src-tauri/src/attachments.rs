@@ -210,6 +210,13 @@ fn detect_image(bytes: &[u8]) -> Option<ImageInfo> {
     })
 }
 
+pub(super) fn image_has_mime(bytes: &[u8], mime: &str) -> bool {
+    detect_image(bytes).is_some_and(|image| {
+        image.mime_type == mime && image.width > 0 && image.height > 0
+            && u64::from(image.width) * u64::from(image.height) <= 40_000_000
+    })
+}
+
 fn validate_image(bytes: &[u8], variant: BlobVariant) -> Result<ImageInfo, String> {
     if bytes.is_empty() {
         return Err("附件内容为空。".into());

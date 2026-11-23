@@ -14,6 +14,8 @@ use uuid::Uuid;
 #[serde(rename_all = "camelCase")]
 struct Segment {
     application: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    window_title: String,
     started_at: String,
     ended_at: String,
 }
@@ -41,8 +43,10 @@ struct Observer {
     journal: Option<Journal>,
     last: Option<(DesktopActivity, Instant)>,
     source: Option<DesktopActivity>,
+    source_at: Option<Instant>,
     browser: Option<DesktopActivity>,
-    active_window: usize,
+    last_timeline_sample: Option<Instant>,
+    last_timeline_save: Option<Instant>,
     focus_since: Option<(String, Instant)>,
 }
 
@@ -136,7 +140,7 @@ fn is_browser(name: &str) -> bool {
     )
 }
 #[cfg(windows)]
-fn alive(window: &DesktopActivity) -> bool {
+pub(super) fn alive(window: &DesktopActivity) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(window.window as _, &mut pid) };
@@ -158,6 +162,7 @@ pub(super) fn remember_source(app: &tauri::AppHandle) {
         } else {
             None
         };
+        state.source_at = state.source.as_ref().map(|_| Instant::now());
     };
 }
 
@@ -231,7 +236,7 @@ pub(crate) fn asaba_observation(
         "pause" => {
             next.enabled = false;
             state.browser = None;
-            state.active_window = 0;
+            state.last_timeline_sample = None;
         }
         "game" => {
             let source = state.source.as_ref().ok_or("请先切到游戏，再打开浅羽。")?;
@@ -298,6 +303,186 @@ pub(crate) fn asaba_activity(
     })
 }
 
+const TIMELINE_TITLE_LIMIT: usize = 180;
+
+pub(super) fn window_title(title: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .filter(|ch| {
+            !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect();
+    cleaned.trim().chars().take(TIMELINE_TITLE_LIMIT).collect()
+}
+
+fn record_segment(
+    journal: &mut Journal,
+    day: &str,
+    app: &str,
+    title: &str,
+    now: &str,
+    continuous: bool,
+) -> bool {
+    if journal.day != day {
+        journal.day = day.into();
+        journal.segments.clear();
+    }
+    if let Some(last) = journal.segments.last_mut().filter(|last| {
+        continuous
+            && last.application == app
+            && last.window_title == title
+            && last.ended_at.as_str() <= now
+    }) {
+        last.ended_at = now.into();
+        return false;
+    }
+    journal.segments.push(Segment {
+        application: app.into(),
+        window_title: title.into(),
+        started_at: now.into(),
+        ended_at: now.into(),
+    });
+    true
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WindowTimeline {
+    enabled: bool,
+    supported: bool,
+    day: String,
+    applications: Vec<ApplicationTime>,
+    recent: Vec<Segment>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplicationTime {
+    application: String,
+    seconds: u64,
+}
+
+fn summarize_timeline(journal: &Journal, today: String) -> WindowTimeline {
+    let mut seconds = std::collections::HashMap::<&str, u64>::new();
+    let mut recent = Vec::new();
+    if journal.day == today {
+        for segment in &journal.segments {
+            let start = chrono::DateTime::parse_from_rfc3339(&segment.started_at);
+            let end = chrono::DateTime::parse_from_rfc3339(&segment.ended_at);
+            if let (Ok(start), Ok(end)) = (start, end) {
+                let elapsed = (end - start).num_seconds().max(0) as u64;
+                *seconds.entry(&segment.application).or_default() += elapsed;
+            }
+        }
+        recent = journal.segments.iter().rev().take(16).cloned().collect();
+    }
+    let mut applications: Vec<_> = seconds
+        .into_iter()
+        .map(|(app, seconds)| ApplicationTime {
+            application: app.into(),
+            seconds,
+        })
+        .collect();
+    applications.sort_unstable_by(|a, b| {
+        b.seconds
+            .cmp(&a.seconds)
+            .then_with(|| a.application.cmp(&b.application))
+    });
+    applications.truncate(12);
+    WindowTimeline {
+        enabled: journal.enabled,
+        supported: cfg!(windows),
+        day: today,
+        applications,
+        recent,
+    }
+}
+
+pub(super) fn window_timeline(app: &tauri::AppHandle) -> Result<WindowTimeline, String> {
+    let observer = app.state::<AsabaObserver>();
+    let mut state = observer.0.lock().map_err(|_| "窗口时间轴暂不可用。")?;
+    state.load(&data_dir(app)?)?;
+    Ok(summarize_timeline(state.journal(), date()))
+}
+
+pub(super) fn window_timeline_for_agent(
+    app: &tauri::AppHandle,
+) -> Result<serde_json::Value, String> {
+    let timeline = window_timeline(app)?;
+    if !timeline.supported || !timeline.enabled {
+        return Ok(
+            serde_json::json!({"enabled":false,"message":"窗口时间轴未开启，没有可依据的前台记录。可在「快捷入口与工具」开启。"}),
+        );
+    }
+    serde_json::to_value(timeline).map_err(|_| "无法读取窗口时间轴。".into())
+}
+
+fn timeline_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("请在主窗口使用窗口时间轴。".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn asaba_window_timeline(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<WindowTimeline, String> {
+    timeline_window(&window)?;
+    window_timeline(&app)
+}
+
+#[tauri::command]
+pub(crate) fn asaba_set_window_timeline(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    enabled: bool,
+) -> Result<WindowTimeline, String> {
+    timeline_window(&window)?;
+    if !cfg!(windows) {
+        return Err("窗口时间轴目前支持 Windows。".into());
+    }
+    let dir = data_dir(&app)?;
+    let observer = app.state::<AsabaObserver>();
+    let mut state = observer.0.lock().map_err(|_| "窗口时间轴暂不可用。")?;
+    state.load(&dir)?;
+    let mut journal = state.journal().clone();
+    if journal.enabled != enabled {
+        journal.enabled = enabled;
+        state.commit(&dir, journal)?;
+        state.last_timeline_sample = None;
+    }
+    Ok(summarize_timeline(state.journal(), date()))
+}
+
+#[cfg(windows)]
+pub(super) fn capture_window(app: &tauri::AppHandle) -> Result<DesktopActivity, String> {
+    let current = activity();
+    if !current.available || current.idle_seconds >= 180 {
+        return Err("当前桌面不可采集，请解锁后重试。".into());
+    }
+    let observer = app.state::<AsabaObserver>();
+    let source = if is_external(&current) {
+        Some(current)
+    } else {
+        let state = observer.0.lock().map_err(|_| "无法定位当前窗口。")?;
+        let explicit = state.source.as_ref().zip(state.source_at);
+        state
+            .last
+            .as_ref()
+            .map(|(window, at)| (window, *at))
+            .into_iter()
+            .chain(explicit)
+            .filter(|(window, at)| at.elapsed() <= Duration::from_secs(90) && alive(window))
+            .max_by_key(|(_, at)| *at)
+            .map(|(window, _)| window.clone())
+    };
+    source
+        .filter(alive)
+        .ok_or_else(|| "没有找到刚才的外部窗口。请切到目标窗口后按 Ctrl+Shift+A。".into())
+}
+
 #[cfg(windows)]
 fn tick(app: &tauri::AppHandle) -> Result<(), String> {
     let dir = data_dir(app)?;
@@ -309,67 +494,53 @@ fn tick(app: &tauri::AppHandle) -> Result<(), String> {
         state.browser = None;
         let _ = app.emit("asaba-observation-changed", ());
     }
+    let sampled_at = Instant::now();
     let external = is_external(&current);
     if external {
-        state.last = Some((current.clone(), Instant::now()));
+        state.last = Some((current.clone(), sampled_at));
     } else if !current.available || current.idle_seconds >= 180 {
         state.last = None;
     }
-    if !state.journal().enabled || !external {
-        if !state.journal().enabled || !current.available || current.idle_seconds >= 90 {
-            state.focus_since = None;
-        }
-        state.active_window = 0;
-        return Ok(());
-    }
-    let today = date();
-    let mut next = state.journal().clone();
-    if next.day != today {
-        next.day = today;
-        next.segments.clear();
-        state.active_window = 0;
-    }
-    if current.idle_seconds >= 90 {
+    let enabled = state.journal().enabled;
+    if !enabled || !external || current.idle_seconds >= 90 {
         state.focus_since = None;
     } else if state
         .focus_since
         .as_ref()
-        .is_none_or(|(name, _)| name != &current.application)
+        .is_none_or(|(app, _)| app != &current.application)
     {
-        state.focus_since = Some((current.application.clone(), Instant::now()));
+        state.focus_since = Some((current.application.clone(), sampled_at));
     }
-    let now = timestamp();
-    let previous = next.segments.last_mut().filter(|last| {
-        state.active_window == current.window
-            && last.application == current.application
-            && chrono::DateTime::parse_from_rfc3339(&last.ended_at)
-                .is_ok_and(|at| Utc::now().timestamp() - at.timestamp() < 12)
-    });
-    let changed = match previous {
-        Some(last) => {
-            if chrono::DateTime::parse_from_rfc3339(&last.ended_at)
-                .is_ok_and(|at| Utc::now().timestamp() - at.timestamp() >= 6)
-            {
-                last.ended_at = now;
-                true
-            } else {
-                false
-            }
-        }
-        None => {
-            next.segments.push(Segment {
-                application: current.application.clone(),
-                started_at: now.clone(),
-                ended_at: now,
-            });
-            true
-        }
-    };
-    if changed {
-        state.commit(&dir, next)?;
+    if !enabled || !external {
+        state.last_timeline_sample = None;
+        return Ok(());
     }
-    state.active_window = current.window;
-
+    let title = window_title(&current.title);
+    if title.is_empty() {
+        state.last_timeline_sample = None;
+        return Ok(());
+    }
+    let continuous = state
+        .last_timeline_sample
+        .replace(sampled_at)
+        .is_some_and(|last| sampled_at.duration_since(last) < Duration::from_secs(7));
+    let journal = state.journal.as_mut().expect("initialized journal");
+    let new_segment = record_segment(
+        journal,
+        &date(),
+        &current.application,
+        &title,
+        &timestamp(),
+        continuous,
+    );
+    if new_segment
+        || state
+            .last_timeline_save
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(12))
+    {
+        write_json(&dir.join("activity.json"), state.journal())?;
+        state.last_timeline_save = Some(sampled_at);
+    }
     Ok(())
 }
 
@@ -394,7 +565,7 @@ pub(super) fn pause(app: &tauri::AppHandle) -> Result<(), String> {
     let mut next = state.journal().clone();
     next.enabled = false;
     state.commit(&dir, next)?;
-    state.active_window = 0;
+    state.last_timeline_sample = None;
     state.browser = None;
     Ok(())
 }
@@ -466,6 +637,85 @@ pub(super) fn cached_recap(app: &tauri::AppHandle) -> Result<Option<Recap>, Stri
 
 pub(super) fn save_recap(app: &tauri::AppHandle, recap: &Recap) -> Result<(), String> {
     write_json(&data_dir(app)?.join("recap.json"), recap)
+}
+
+#[cfg(test)]
+mod timeline_tests {
+    use super::*;
+
+    #[test]
+    fn window_titles_are_clean_and_bounded() {
+        assert_eq!(window_title("  计划\u{202e}\tA\u{0000}  "), "计划A");
+        assert!(window_title("\t \n").is_empty());
+        assert_eq!(
+            window_title(&"甲".repeat(300)).chars().count(),
+            TIMELINE_TITLE_LIMIT
+        );
+    }
+
+    #[test]
+    fn continuous_titles_merge_but_switches_and_breaks_split() {
+        let mut journal = Journal::default();
+        let day = "2026-11-23";
+        let at = |seconds| format!("2026-11-23T02:00:{seconds:02}+00:00");
+        assert!(record_segment(
+            &mut journal,
+            day,
+            "editor.exe",
+            "稿件",
+            &at(0),
+            false
+        ));
+        assert!(!record_segment(
+            &mut journal,
+            day,
+            "editor.exe",
+            "稿件",
+            &at(4),
+            true
+        ));
+        assert!(record_segment(
+            &mut journal,
+            day,
+            "editor.exe",
+            "另一页",
+            &at(6),
+            true
+        ));
+        assert!(record_segment(
+            &mut journal,
+            day,
+            "editor.exe",
+            "另一页",
+            &at(30),
+            false
+        ));
+        assert_eq!(journal.segments.len(), 3);
+        let timeline = summarize_timeline(&journal, day.into());
+        assert_eq!(timeline.applications[0].seconds, 4);
+        assert_eq!(timeline.recent[0].started_at, at(30));
+    }
+
+    #[test]
+    fn old_activity_files_still_contribute_to_daily_totals() {
+        let json = r#"{"enabled":true,"day":"2026-11-23","segments":[
+          {"application":"editor","startedAt":"2026-11-23T04:00:00Z","endedAt":"2026-11-23T04:03:00Z"},
+          {"application":"browser","startedAt":"2026-11-23T05:00:00Z","endedAt":"2026-11-23T05:01:00Z"},
+          {"application":"editor","windowTitle":"draft","startedAt":"2026-11-23T06:00:00Z","endedAt":"2026-11-23T06:02:00Z"}]}"#;
+        let journal: Journal = serde_json::from_str(json).unwrap();
+        assert!(journal.segments[0].window_title.is_empty());
+        assert!(serde_json::to_value(&journal.segments[0])
+            .unwrap()
+            .get("windowTitle")
+            .is_none());
+        let timeline = summarize_timeline(&journal, journal.day.clone());
+        assert_eq!(timeline.applications[0].application, "editor");
+        assert_eq!(timeline.applications[0].seconds, 300);
+        assert_eq!(timeline.recent[0].window_title, "draft");
+        assert!(summarize_timeline(&journal, "2026-11-24".into())
+            .recent
+            .is_empty());
+    }
 }
 
 #[cfg(test)]

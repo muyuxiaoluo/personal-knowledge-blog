@@ -529,6 +529,8 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         function("query_projects", "查询项目、阶段、下一步行动、近期日志、关联笔记数和绑定目录。可按项目 ID 或关键词缩小范围。", json!({"projectId":string,"query":string}), &[]),
         function("inspect_project_folder", "只读浏览项目已绑定的目录，或读取目录内 UTF-8 文本、DOCX 的简短正文。subPath 是可选的相对路径。", json!({"projectId":string,"subPath":string}), &["projectId"]),
         function("search_notes", "按关键词检索本地笔记与文章。", json!({"query":string}), &["query"]),
+        function("read_window_timeline", "读取今日前台应用停留时长与近期窗口标题。窗口标题只能说明前台显示过什么，不能证明用户做过什么。", json!({}), &[]),
+        function("search_project_history", "按关键词检索项目的历史决定、进展日志、已确认成果、观察记录和提案评估。可选 projectId。", json!({"query":string,"projectId":string}), &["query"]),
         function("read_ambient_sensors", "只读天气、近七天健康、今日专注及 AI 资讯缓存。", json!({}), &[]),
         function("web_search", "搜索公开网页。使用公开关键词，避免向搜索服务提交私人档案、笔记或文件内容。", json!({"query":string}), &["query"]),
         function("read_local_file", "读取本轮明确附带文件的正文。使用附件 ID。", json!({"attachmentId":string}), &["attachmentId"]),
@@ -551,6 +553,8 @@ pub(super) fn activity(name: &str) -> &'static str {
         "query_projects" => "查询项目",
         "inspect_project_folder" => "只读查看项目文件夹",
         "search_notes" => "检索本地笔记",
+        "read_window_timeline" => "读取窗口时间轴",
+        "search_project_history" => "检索项目历史",
         "read_ambient_sensors" => "读取本地传感器",
         "web_search" => "检索公开资料",
         "read_local_file" => "读取附件",
@@ -607,6 +611,17 @@ impl Tools<'_> {
                 let args: SearchInput = decode(value)?;
                 let mut db = acquire(self.app).await?;
                 search_notes(&mut db, &checked(args.query, 128)?).await?
+            }
+            "read_window_timeline" => {
+                let _: Empty = decode(value)?;
+                crate::asaba::window_timeline_for_agent(self.app)?
+            }
+            "search_project_history" => {
+                let args: ProjectsInput = decode(value)?;
+                let query = checked(args.query.ok_or("请输入项目历史关键词。")?, 128)?;
+                let id = args.project_id.map(|value| checked(value, 300)).transpose()?;
+                let mut db = acquire(self.app).await?;
+                search_project_history(&mut db, &query, id.as_deref()).await?
             }
             "read_ambient_sensors" => {
                 let _: Empty = decode(value)?;
@@ -912,6 +927,51 @@ async fn search_notes(db: &mut SqliteConnection, query: &str) -> Result<Value, S
         }
     }
     Ok(json!({"notes":notes.into_iter().take(8).map(parse_json).collect::<Vec<_>>()}))
+}
+
+async fn search_project_history(db: &mut SqliteConnection, query: &str, project_id: Option<&str>) -> Result<Value, String> {
+    // All SQL fragments are fixed. The query, project and LIKE pattern are bound.
+    let log_body = "CASE WHEN body LIKE '行动推进｜%' AND json_valid(substr(body,6))
+        THEN trim(coalesce(json_extract(substr(body,6),'$.title'),'') || ' · '
+            || coalesce(json_extract(substr(body,6),'$.result'),'') || ' · 下一步：'
+            || coalesce(json_extract(substr(body,6),'$.nextFocus'),''))
+        ELSE body END";
+    let sources = [
+        ("project_logs", format!("SELECT id,project_id,created_at AS date,'log' AS entry_type,{log_body} AS content FROM project_logs")),
+        ("project_accumulations", "SELECT id,project_id,updated_at AS date,
+            CASE kind WHEN 'confirmed_outcome' THEN 'confirmed_outcome' ELSE 'observation' END AS entry_type,
+            title || ' · ' || completed_work || ' · ' || takeaway || ' · ' || reference AS content
+            FROM project_accumulations".into()),
+        ("project_proposals", "SELECT id,project_id,updated_at AS date,'proposal' AS entry_type,
+            title || ' · ' || problem || ' · ' || expected_value || ' · ' || cost || ' · ' || status || ' · ' || review_note AS content
+            FROM project_proposals".into()),
+    ];
+    let pattern = like(query);
+    let mut entries = Vec::new();
+    for (table, source) in sources {
+        if !has_table(&mut *db, table).await? {
+            continue;
+        }
+        let sql = format!("SELECT id,project_id,date,entry_type,
+            substr(content,max(1,instr(lower(content),lower(?1))-90),420) AS excerpt
+            FROM ({source}) WHERE project_id IS NOT NULL AND (?2 IS NULL OR project_id=?2)
+            AND content LIKE ?3 ESCAPE '\\' ORDER BY date DESC,id LIMIT 10");
+        let rows = sqlx::query(&sql).bind(query).bind(project_id).bind(&pattern)
+            .fetch_all(&mut *db).await.map_err(db_error)?;
+        for row in rows {
+            let excerpt: String = row.get("excerpt");
+            let excerpt = excerpt.strip_prefix("接续点｜")
+                .and_then(|log| log.splitn(3, '｜').nth(2))
+                .unwrap_or(&excerpt)
+                .split_whitespace().collect::<Vec<_>>().join(" ");
+            entries.push((row.get::<String, _>("date"), row.get::<String, _>("id"),
+                json!({"projectId":row.get::<String,_>("project_id"),
+                       "type":row.get::<String,_>("entry_type"),
+                       "date":row.get::<String,_>("date"),"excerpt":excerpt})));
+        }
+    }
+    entries.sort_unstable_by(|a,b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(json!({"entries":entries.into_iter().take(10).map(|(_,_,entry)|entry).collect::<Vec<_>>() }))
 }
 
 async fn cache(
@@ -1239,14 +1299,19 @@ fn inspect_project_folder(
 }
 
 const MAX_ATTACHMENT_BYTES: u64 = 1024 * 1024;
+const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Attachments(Vec<Attachment>);
 
 struct Attachment {
     name: String,
-    docx: bool,
-    file: File,
+    content: AttachmentContent,
+}
+
+enum AttachmentContent {
+    Document { docx: bool, file: File },
+    Image { url: Option<String> },
 }
 
 impl Attachments {
@@ -1255,30 +1320,45 @@ impl Attachments {
             return Err("每轮最多可附带五个文件。".into());
         }
         let mut files = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for path in paths {
             let path = PathBuf::from(path);
             if !path.is_absolute() {
                 return Err("附件需要使用本机绝对路径。".into());
             }
             let path = path.canonicalize().map_err(|_| "无法定位附件。")?;
+            if !seen.insert(path.clone()) {
+                continue;
+            }
             if !path.is_file() {
                 return Err("附件须为普通文件。".into());
             }
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or("附件文件名无法读取。")?
-                .to_owned();
-            let docx = path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("docx"));
+            let name = path.file_name().and_then(|name| name.to_str())
+                .ok_or("附件文件名无法读取。")?.to_owned();
+            let extension = path.extension().and_then(|v| v.to_str()).unwrap_or_default().to_ascii_lowercase();
             let file = File::open(path).map_err(|_| "无法打开附件。")?;
-            let metadata = file.metadata().map_err(|_| "无法读取附件大小。")?;
-            if !metadata.is_file() || metadata.len() > MAX_ATTACHMENT_BYTES {
-                return Err("每个附件须为不超过 1 MiB 的普通文件。".into());
+            let info = file.metadata().map_err(|_| "无法读取附件大小。")?;
+            if !info.is_file() {
+                return Err("附件须为普通文件。".into());
             }
-            files.push(Attachment { name, docx, file });
+            let image_mime = match extension.as_str() {
+                "png" => Some("image/png"),
+                "jpg" | "jpeg" => Some("image/jpeg"),
+                "webp" => Some("image/webp"),
+                _ => None,
+            };
+            let content = if let Some(mime) = image_mime {
+                if info.len() > MAX_IMAGE_BYTES {
+                    return Err("每张图片不能超过 4 MiB。".into());
+                }
+                AttachmentContent::Image { url: Some(image_data_url(file, mime)?) }
+            } else {
+                if info.len() > MAX_ATTACHMENT_BYTES {
+                    return Err("每个文本或 DOCX 附件不能超过 1 MiB。".into());
+                }
+                AttachmentContent::Document { docx: extension == "docx", file }
+            };
+            files.push(Attachment { name, content });
         }
         Ok(Self(files))
     }
@@ -1288,15 +1368,22 @@ impl Attachments {
             .iter()
             .enumerate()
             .map(|(index, file)| {
-                let name: String = file
-                    .name
-                    .chars()
-                    .filter(|char| !char.is_control())
-                    .collect();
-                format!("- {}（attachment-{}）", clip(&name, 160), index + 1)
+                let name: String = file.name.chars().filter(|char| !char.is_control()).collect();
+                let name = clip(&name, 160);
+                match file.content {
+                    AttachmentContent::Document { .. } => format!("- {}（attachment-{}）", name, index + 1),
+                    AttachmentContent::Image { .. } => format!("- [附图：{name}]"),
+                }
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    pub(super) fn take_image_parts(&mut self) -> Vec<Value> {
+        self.0.iter_mut().filter_map(|file| {
+            let AttachmentContent::Image { url } = &mut file.content else { return None };
+            Some(json!({"type":"image_url","image_url":{"url":url.take()?}}))
+        }).collect()
     }
 
     async fn read(&self, id: &str) -> Result<Value, String> {
@@ -1307,8 +1394,11 @@ impl Attachments {
         let attachment = index
             .and_then(|index| self.0.get(index))
             .ok_or("只能读取本轮附带的文件。")?;
-        let mut file = attachment.file.try_clone().map_err(|_| "无法读取附件。")?;
-        let docx = attachment.docx;
+        let AttachmentContent::Document { file, docx } = &attachment.content else {
+            return Err("图片由本轮对话直接提供，无须读取正文。".into());
+        };
+        let mut file = file.try_clone().map_err(|_| "无法读取附件。")?;
+        let docx = *docx;
         let content = tauri::async_runtime::spawn_blocking(move || {
             file.seek(SeekFrom::Start(0))
                 .map_err(|_| "无法读取附件。")?;
@@ -1320,6 +1410,19 @@ impl Attachments {
             json!({"name":attachment.name,"text":clip(&content,12_000),"truncated":content.chars().count()>12_000}),
         )
     }
+}
+
+fn image_data_url(reader: impl Read, mime: &str) -> Result<String, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let mut bytes = Vec::new();
+    reader.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes).map_err(|_| "无法读取图片。")?;
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err("每张图片不能超过 4 MiB。".into());
+    }
+    if !crate::attachments::image_has_mime(&bytes, mime) {
+        return Err("图片内容损坏、尺寸过大或与扩展名不符。请使用 PNG、JPG 或 WebP。".into());
+    }
+    Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
 }
 
 fn document_text(reader: impl Read, docx: bool) -> Result<String, String> {
@@ -1404,6 +1507,49 @@ mod tests {
             cfg!(windows)
         );
         assert!(!mentions_repository_path(input, r"D:\Work\Unrelated"));
+    }
+
+    #[test]
+    fn oversized_images_and_mislabeled_content_are_rejected() {
+        assert!(image_data_url(std::io::repeat(0), "image/png").unwrap_err().contains("4 MiB"));
+        assert!(image_data_url(&b"not a png"[..], "image/png").is_err());
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 1, 1);
+            encoder.set_color(png::ColorType::Rgb);
+            let mut encoder = encoder.write_header().unwrap();
+            encoder.write_image_data(&[10, 25, 40]).unwrap();
+        }
+        assert!(image_data_url(png_bytes.as_slice(), "image/png").unwrap().starts_with("data:image/png;base64,"));
+        assert!(image_data_url(png_bytes.as_slice(), "image/jpeg").is_err());
+    }
+
+    #[test]
+    fn project_history_searches_legacy_logs_then_merges_outcomes_and_reviews() {
+        use sqlx::Connection as _;
+        tauri::async_runtime::block_on(async {
+            let mut db = SqliteConnection::connect(":memory:").await.unwrap();
+            assert_eq!(search_project_history(&mut db, "验收", None).await.unwrap()["entries"], json!([]));
+            db.execute(r#"CREATE TABLE project_logs(id TEXT,project_id TEXT,body TEXT,created_at TEXT);
+                INSERT INTO project_logs VALUES ('1','p','行动推进｜{"title":"原型","result":"完成验收","nextFocus":"写说明"}','2026-11-20');
+                INSERT INTO project_logs VALUES ('2','other','临时验收','2026-11-22');
+                INSERT INTO project_logs VALUES ('3','p','测试通过率 95%','2026-11-21');"#).await.unwrap();
+            let logs = search_project_history(&mut db, "验收", Some("p")).await.unwrap();
+            let entries = logs["entries"].as_array().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["type"], "log");
+            assert_eq!(entries[0]["excerpt"], "原型 · 完成验收 · 下一步：写说明");
+            assert_eq!(search_project_history(&mut db, "%", None).await.unwrap()["entries"].as_array().unwrap().len(), 1);
+            db.execute(r#"CREATE TABLE project_accumulations(id TEXT,project_id TEXT,kind TEXT,title TEXT,completed_work TEXT,takeaway TEXT,reference TEXT,updated_at TEXT);
+                INSERT INTO project_accumulations VALUES ('4','p','confirmed_outcome','原型','验收已通过','','','2026-11-23');
+                INSERT INTO project_accumulations VALUES ('5','p','other','观察记录','验收时的边界','','','2026-11-21');
+                CREATE TABLE project_proposals(id TEXT,project_id TEXT,title TEXT,problem TEXT,expected_value TEXT,cost TEXT,status TEXT,review_note TEXT,updated_at TEXT);
+                INSERT INTO project_proposals VALUES ('6','p','方案','','','','accepted','验收中评估为可行','2026-11-22');"#).await.unwrap();
+            let results = search_project_history(&mut db, "验收", Some("p")).await.unwrap();
+            let kinds: Vec<_> = results["entries"].as_array().unwrap().iter()
+                .map(|row| row["type"].as_str().unwrap()).collect();
+            assert_eq!(kinds, ["confirmed_outcome", "proposal", "observation", "log"]);
+        });
     }
 
     #[test]

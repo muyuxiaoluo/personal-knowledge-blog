@@ -10,6 +10,7 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } fro
 import { errorMessage } from "../app/data/error-message";
 import { CLOUD_SYNC_ENABLED_KEY, loadCloudSyncEnabled, startDesktopSyncSchedule, startSyncSessionRestore } from "./sync-schedule";
 import { AsabaDataSafetySettings } from "./v2/AsabaDataSafetySettings";
+import type { ScreenDraft } from "./v2/useAsabaComposerMedia";
 import { DesktopThemeProvider, loadDesktopTheme, saveDesktopTheme, type ThemeId } from "./DesktopThemes";
 import {
   loadDesktopFontPreset,
@@ -235,6 +236,19 @@ export function DesktopApp() {
   const [cloudTasks, setCloudTasks] = useState(0);
   const cloudTasksRef = useRef(0);
   const [legacyMode, setLegacyMode] = useState(false);
+  const [screenDraft, setScreenDraft] = useState<ScreenDraft | null>(null);
+  const clearScreenDraft = useCallback(() => setScreenDraft(null), []);
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    const subscription = listen<ScreenDraft>("asaba-screen-draft", ({ payload }) => {
+      if (!active) return;
+      setLegacyMode(false);
+      setScreenDraft(payload);
+    });
+    void subscription.catch(() => undefined);
+    return () => { active = false; void subscription.then((stop) => stop()).catch(() => undefined); };
+  }, []);
   const [lastSyncAccount, setLastSyncAccount] = useState(() => {
     const savedUsername = localStorage.getItem("mind-garden.username");
     const savedServer = localStorage.getItem("mind-garden.server-url");
@@ -958,6 +972,8 @@ export function DesktopApp() {
             quickLinks={quickLinks}
             dataRevision={revision}
             backingUp={backingUp}
+            screenDraft={screenDraft}
+            onScreenDraftHandled={clearScreenDraft}
             dataSafetySettings={
               <AsabaDataSafetySettings enabled={cloudSyncEnabled} connected={!!session}
                 busy={syncing || cloudTasks > 0} pendingCount={pendingCount} onToggle={toggleCloudSync}
