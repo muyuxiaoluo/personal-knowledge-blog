@@ -17,7 +17,7 @@ export function prepareNoteForSave(draft: Article, original: Article | null): Ar
   return {
     ...draft,
     title: draft.title.trim(),
-    summary: draft.body === original?.body ? original.summary : plainNoteExcerpt(draft.body),
+    summary: draft.body === original?.body ? draft.summary || original.summary : plainNoteExcerpt(draft.body),
   };
 }
 

@@ -1,0 +1,139 @@
+@layer asaba {
+  .asaba-v2-projects-scroll {
+    min-height: 0;
+    display: grid;
+    align-content: start;
+    gap: 14px;
+    overflow-y: auto;
+    padding: 3px 5px 12px 3px;
+    scrollbar-width: thin;
+  }
+
+  .asaba-v2-project-groups { align-self: flex-start; flex-shrink: 0; }
+
+  .asaba-v2-project-card {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+
+  .asaba-v2-project-card > .asaba-v2-card-actions { margin-top: auto; padding-top: 12px; }
+
+  .asaba-v2-project-card > .asaba-v2-card-summary {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+  }
+
+  .asaba-v2-inbox {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px 16px;
+    align-items: center;
+    padding-block: 10px;
+  }
+
+  .asaba-v2-inbox details[open] { grid-column: 1 / -1; }
+  .asaba-v2-inbox summary { cursor: pointer; font-size: 13px; }
+  .asaba-v2-inbox .asaba-v2-task-row { margin-top: 6px; flex-wrap: wrap; }
+  .asaba-v2-inbox .asaba-v2-task-row strong { overflow-wrap: anywhere; }
+  .asaba-v2-inbox .ui-select { width: 144px; }
+
+  .asaba-v2-project-title-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+  }
+
+  .asaba-v2-project-title-line h1 { overflow-wrap: anywhere; }
+  .asaba-v2-project-card .asaba-v2-project-snippet {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    white-space: pre-line;
+    overflow-wrap: anywhere;
+  }
+  .asaba-v2-project-warm { color: var(--v2-warm-ink, #9a6b1e); font-size: 12px; }
+  .asaba-v2-project-warm-box { background: var(--v2-warm-soft); }
+
+  .asaba-v2-runbook-command {
+    margin: 6px 0;
+    font-size: 12px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
+
+  .asaba-v2-project-docs-head { flex-wrap: wrap; }
+  .asaba-v2-project-doc-update {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 10px;
+    padding: 8px;
+    border: 1px solid var(--v2-border);
+    border-radius: 10px;
+    background: color-mix(in srgb, #cbe5f8 43%, var(--v2-surface));
+    font-size: 12px;
+    overflow-wrap: anywhere;
+  }
+
+  .asaba-v2-project-doc-list,
+  .asaba-v2-project-doc-options { margin: 0; padding: 0; list-style: none; }
+  .asaba-v2-project-doc-list li { display: flex; align-items: center; gap: 6px; }
+  .asaba-v2-project-doc-list .asaba-v2-card-meta { flex-shrink: 0; }
+  .asaba-v2-project-doc-link > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .asaba-v2-project-doc-picker {
+    box-sizing: border-box;
+    width: min(540px, calc(100% - 32px));
+    max-height: calc(100% - 32px);
+    padding: 18px 20px;
+    border: 1px solid var(--v2-border);
+    border-radius: 18px;
+    background: var(--v2-surface);
+    box-shadow: var(--v2-shadow);
+    color: var(--v2-ink);
+  }
+  .asaba-v2-project-doc-picker::backdrop { background: rgb(36 28 22 / 36%); }
+  .asaba-v2-project-doc-picker h2 { margin: 0 0 12px; font-size: 18px; }
+  .asaba-v2-project-doc-options { max-height: min(48vh, 360px); overflow-y: auto; margin-top: 8px; }
+  .asaba-v2-project-doc-options li + li { border-top: 1px solid var(--v2-border); }
+  .asaba-v2-project-doc-options label { display: flex; align-items: center; gap: 10px; padding: 8px 4px; }
+  .asaba-v2-project-doc-options span { min-width: 0; overflow-wrap: anywhere; }
+  .asaba-v2-project-doc-options strong { display: block; font-size: 13px; }
+  .asaba-v2-project-doc-options small { color: var(--v2-muted); }
+  .asaba-v2-project-doc-picker footer > span { margin-inline-end: auto; }
+
+  .asaba-v2-project-doc-reader .asaba-v2-page-head { overflow-wrap: anywhere; }
+  .asaba-v2-project-doc-reader .asaba-v2-page-head > div { min-width: 0; }
+  .asaba-v2-project-doc-reader .asaba-v2-page-head > .ui-button { flex-shrink: 0; }
+  .asaba-v2-project-doc-content { flex: 1; min-height: 0; overflow: auto; }
+  .asaba-v2-project-doc-content > .asaba-note-document { margin: 0; max-width: none; }
+
+  @media (max-width: 720px) {
+    .asaba-v2-inbox { grid-template-columns: minmax(0, 1fr); }
+  }
+}
+
+.asaba-v2-card-title > .asaba-v2-project-card-title {
+  justify-content: flex-start;
+  min-height: 0;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+  text-align: start;
+  font: inherit;
+  color: inherit;
+  overflow-wrap: anywhere;
+}
+
+.asaba-v2-project-doc-list .asaba-v2-project-doc-link { flex: 1; min-width: 0; justify-content: flex-start; }

@@ -7,7 +7,7 @@ use std::{
   cell::{Cell, RefCell},
   collections::{HashSet, VecDeque},
   mem, panic,
-  rc::Rc,
+  sync::Arc,
   time::Instant,
 };
 
@@ -24,7 +24,9 @@ use crate::{
   window::WindowId,
 };
 
-pub(crate) type EventLoopRunnerShared<T> = Rc<EventLoopRunner<T>>;
+// Tauri clones and drops window targets on worker threads. Only ownership is shared;
+// the runner's interior state is still confined to the event-loop thread.
+pub(crate) type EventLoopRunnerShared<T> = Arc<EventLoopRunner<T>>;
 pub(crate) struct EventLoopRunner<T: 'static> {
   // The event loop's win32 handles
   thread_msg_target: HWND,
@@ -43,6 +45,42 @@ pub(crate) struct EventLoopRunner<T: 'static> {
 }
 
 pub type PanicError = Box<dyn Any + Send + 'static>;
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::{sync::Barrier, thread};
+
+  // Match the runtime's cross-thread use of a window target, without touching the
+  // main-thread-only runner state. The owner outlives all worker handles.
+  struct RunnerHandle(EventLoopRunnerShared<()>);
+  unsafe impl Send for RunnerHandle {}
+
+  impl RunnerHandle {
+    fn churn(self, start: &Barrier) {
+      start.wait();
+      for _ in 0..50_000 {
+        let handle = self.0.clone();
+        drop(std::hint::black_box(handle));
+      }
+    }
+  }
+
+  #[test]
+  fn window_targets_can_clone_and_drop_the_runner_concurrently() {
+    let owner = Arc::new(EventLoopRunner::new(HWND::default(), 0));
+    let start = Barrier::new(9);
+    thread::scope(|scope| {
+      for _ in 0..8 {
+        let handle = RunnerHandle(owner.clone());
+        let start = &start;
+        scope.spawn(move || handle.churn(start));
+      }
+      RunnerHandle(owner.clone()).churn(&start);
+    });
+    assert_eq!(Arc::strong_count(&owner), 1);
+  }
+}
 
 /// See `move_state_to` function for details on how the state loop works.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

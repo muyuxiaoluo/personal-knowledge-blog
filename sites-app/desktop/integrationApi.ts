@@ -42,6 +42,12 @@ function requireTauri() {
 }
 
 export const desktopApi = {
+  imageSearch: {
+    async fetch(url: string) {
+      requireTauri();
+      return invoke<{ mime: string; dataBase64: string }>("asaba_fetch_image_proxy", { url });
+    },
+  },
   xiaomi: {
     status: () => { requireTauri(); return invoke<XiaomiConnection>("xiaomi_health_status"); },
     qrStart: () => { requireTauri(); return invoke<XiaomiQrLoginReply>("xiaomi_health_qr_start"); },

@@ -112,6 +112,42 @@ const schema = [
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
     FOREIGN KEY (sha256) REFERENCES blobs(sha256) ON DELETE CASCADE
   )`,
+  `CREATE TABLE IF NOT EXISTS mobile_inbox_items (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id INTEGER NOT NULL,
+    client_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('meal','expense','note','link')),
+    text TEXT NOT NULL,
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    blob_sha256 TEXT,
+    source TEXT NOT NULL CHECK(source IN ('pwa','macrodroid','shortcut')),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','ingested','archived')),
+    desktop_ref TEXT,
+    created_at TEXT NOT NULL,
+    ingested_at TEXT,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id, blob_sha256) REFERENCES user_blobs(user_id, sha256)
+  )`,
+  `CREATE TABLE IF NOT EXISTS inbox_tokens (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT,
+    revoked_at TEXT,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  )`,
+  `CREATE TABLE IF NOT EXISTS mobile_snapshots (
+    user_id INTEGER PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  )`,
+  "CREATE UNIQUE INDEX IF NOT EXISTS mobile_inbox_client_idx ON mobile_inbox_items(user_id, client_id)",
+  "CREATE INDEX IF NOT EXISTS mobile_inbox_status_idx ON mobile_inbox_items(user_id, status, created_at DESC)",
+  "CREATE INDEX IF NOT EXISTS mobile_inbox_blob_idx ON mobile_inbox_items(user_id, blob_sha256)",
+  "CREATE INDEX IF NOT EXISTS inbox_tokens_user_idx ON inbox_tokens(user_id, created_at DESC)",
   "CREATE INDEX IF NOT EXISTS changes_user_sequence_idx ON changes(user_id, sequence)",
   "CREATE INDEX IF NOT EXISTS changes_user_article_sequence_idx ON changes(user_id, article_id, sequence DESC)",
   "CREATE INDEX IF NOT EXISTS articles_user_updated_idx ON articles(user_id, updated_at DESC)",
@@ -657,7 +693,10 @@ export class SyncDatabase {
 
     let removedUserLinks = 0;
     const candidates = this.database.prepare(
-      "SELECT user_id, sha256 FROM user_blobs WHERE created_at < ?",
+      `SELECT user_id, sha256 FROM user_blobs WHERE created_at < ? AND NOT EXISTS (
+         SELECT 1 FROM mobile_inbox_items
+         WHERE mobile_inbox_items.user_id = user_blobs.user_id AND blob_sha256 = user_blobs.sha256
+       )`,
     ).all(blobCutoff);
     const removeUserBlob = this.database.prepare(
       "DELETE FROM user_blobs WHERE user_id = ? AND sha256 = ?",

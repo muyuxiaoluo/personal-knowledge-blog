@@ -15,7 +15,17 @@ mod asaba;
 #[cfg(desktop)]
 mod asaba_agent;
 #[cfg(desktop)]
+mod asaba_heartbeat;
+#[cfg(desktop)]
+mod asaba_image_search;
+#[cfg(desktop)]
+mod asaba_mcp;
+#[cfg(desktop)]
 mod asaba_media;
+#[cfg(desktop)]
+mod asaba_mobile_inbox;
+#[cfg(desktop)]
+mod asaba_note_taxonomy;
 #[cfg(desktop)]
 mod asaba_profile;
 #[cfg(desktop)]
@@ -34,6 +44,8 @@ mod companion_capture;
 mod companion_codex;
 #[cfg(desktop)]
 mod companion_dictation;
+#[cfg(desktop)]
+mod companion_hub;
 #[cfg(desktop)]
 mod companion_stage;
 #[cfg(desktop)]
@@ -291,7 +303,7 @@ async fn restore_backup(app: tauri::AppHandle, source_path: String) -> Result<()
         .filter_map(|directory| directory.canonicalize().ok())
         .any(|directory| canonical_source.starts_with(directory));
     if !allowed {
-        return Err("只能恢复个人工作台备份目录中的文件。".into());
+        return Err("只能恢复浅羽备份目录中的文件。".into());
     }
     backup::restore_backup_file(&app, &canonical_source).await
 }
@@ -351,6 +363,9 @@ pub fn run() {
         .manage(companion::CompanionState::default())
         .manage(asaba::AsabaObserver::default())
         .manage(asaba_agent::AgentState::default())
+        .manage(asaba_heartbeat::HeartbeatState::default())
+        .manage(asaba_mcp::McpState::default())
+        .manage(asaba_mobile_inbox::MobileBridgeState::default())
         .manage(asaba_profile::ProfileWrites::default())
         .manage(companion_worker::AsabaWorkers::default())
         .manage(companion_tts::QianyuVoice::default())
@@ -378,7 +393,7 @@ pub fn run() {
                     Some(vec!["--hidden"]),
                 ))?;
                 // 开机自启动会附带 --hidden 参数：此时隐藏主窗口，仅保留托盘图标，
-                // 用户可以从托盘菜单“打开个人工作台”随时唤出界面。
+                // 用户可以从托盘菜单“打开浅羽”随时唤出界面。
                 if std::env::args().any(|arg| arg == "--hidden") {
                     if let Some(window) = app.get_webview_window("main") {
                         window.hide()?;
@@ -386,7 +401,7 @@ pub fn run() {
                 }
 
                 let show_item =
-                    MenuItem::with_id(app, "show", "打开个人工作台", true, None::<&str>)?;
+                    MenuItem::with_id(app, "show", "打开浅羽", true, None::<&str>)?;
                 let capture_item =
                     MenuItem::with_id(app, "capture", "快速记录", true, None::<&str>)?;
                 let health_item =
@@ -406,7 +421,7 @@ pub fn run() {
                 )?;
 
                 let mut tray = TrayIconBuilder::new()
-                    .tooltip("个人工作台")
+                    .tooltip("浅羽")
                     .menu(&menu)
                     .show_menu_on_left_click(false)
                     .on_menu_event(|app, event| match event.id.as_ref() {
@@ -451,6 +466,7 @@ pub fn run() {
                 companion::start(app.handle().clone());
                 companion_stage::start(app.handle().clone());
                 asaba::start(app.handle().clone());
+                asaba_heartbeat::start(app.handle().clone());
                 companion_worker::recover(app.handle().clone());
                 companion::register_voice_shortcut(app.handle());
                 asaba_media::register_capture_shortcut(app.handle());
@@ -480,24 +496,63 @@ pub fn run() {
             companion::asaba_cancel_recap,
             asaba::asaba_observation,
             asaba::asaba_window_timeline,
+            companion_hub::companion_hub_snapshot,
+            companion_hub::companion_hub_start_focus,
+            companion_hub::companion_hub_stop_focus,
+            companion_hub::companion_hub_complete_task,
             asaba::asaba_set_window_timeline,
             asaba_media::asaba_capture_active_screen,
             asaba::asaba_activity,
             asaba::asaba_shot,
             asaba::asaba_restore_source,
             asaba_agent::asaba_agent_send,
+            asaba_agent::asaba_agent_set_workspace_folder,
+            asaba_agent::asaba_agent_set_workspace_folders,
+            asaba_agent::asaba_agent_classify_drop,
+            asaba_note_taxonomy::asaba_suggest_note_taxonomy,
             asaba_agent::asaba_agent_cancel,
             asaba_agent::asaba_agent_confirm_action,
             asaba_agent::asaba_agent_mark_action_committed,
             asaba_agent::asaba_agent_history,
+            asaba_agent::asaba_agent_list_sessions,
+            asaba_agent::asaba_agent_handoff_session,
+            asaba_agent::asaba_agent_rename_session,
+            asaba_agent::asaba_agent_delete_session,
+            asaba_image_search::proxy::asaba_fetch_image_proxy,
+            asaba_image_search::settings::asaba_image_search_status,
+            asaba_image_search::settings::asaba_image_search_configure,
+            asaba_tools::project_docs::asaba_project_list_markdown_files,
+            asaba_tools::project_docs::asaba_project_mounted_docs_status,
+            asaba_tools::project_docs::asaba_project_read_markdown_doc,
             asaba_profile::asaba_profile_read,
+            asaba_mcp::asaba_mcp_list_servers,
+            asaba_mcp::asaba_mcp_save_server,
+            asaba_mcp::asaba_mcp_delete_server,
+            asaba_mcp::asaba_mcp_refresh_server,
+            asaba_mcp::asaba_mcp_set_tool_policy,
+            asaba_mcp::asaba_mcp_builtin_presets,
+            asaba_mobile_inbox::asaba_mobile_bridge_status,
+            asaba_mobile_inbox::asaba_mobile_bridge_configure,
+            asaba_mobile_inbox::asaba_mobile_inbox_pull,
+            asaba_mobile_inbox::asaba_mobile_inbox_ack,
+            asaba_mobile_inbox::asaba_mobile_snapshot_push,
+            asaba_mobile_inbox::asaba_mobile_token_manage,
             asaba_profile::asaba_profile_write,
+            asaba_profile::asaba_memory_read,
+            asaba_profile::asaba_memory_write,
+            asaba_profile::asaba_memory_clear,
+            asaba_heartbeat::asaba_heartbeat_status,
+            asaba_heartbeat::asaba_heartbeat_set_enabled,
+            asaba_heartbeat::asaba_heartbeat_dismiss,
+            asaba_heartbeat::asaba_heartbeat_sync_provider,
             companion_worker::asaba_jobs,
             companion_worker::asaba_attention_jobs,
             companion_worker::asaba_repository,
+            companion_worker::asaba_repositories,
             companion_worker::asaba_repository_status,
             companion_worker::asaba_polish_delegation,
             companion_worker::asaba_bind_repository,
+            companion_worker::asaba_bind_repositories,
             companion_worker::asaba_delegate,
             companion_worker::asaba_mark_archived,
             companion_worker::asaba_job_action,
@@ -591,6 +646,9 @@ pub fn run() {
             #[cfg(windows)]
             if matches!(event, tauri::RunEvent::Exit) {
                 developer_mode::record("app_exit");
+                if let Err(error) = asaba::flush_timeline(app) {
+                    eprintln!("[asaba-timeline] {error}");
+                }
                 companion::stop(app);
             }
             #[cfg(not(windows))]

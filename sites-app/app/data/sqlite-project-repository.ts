@@ -1,4 +1,6 @@
 import { projectDateKind } from "../project-dates";
+import { nextRevision } from "./project-revision";
+import { normalizeMountedDocs, readMountedDocs } from "./project-mounted-docs";
 import type { CareerWrite } from "../asaba-career";
 import { routeParents, validateRoute } from "../project-route";
 import { prepareProjectRoute } from "../project-route-proposal";
@@ -12,6 +14,7 @@ import type {
   ProjectLog,
   ProjectLogKind,
   ProjectPlanningMode,
+  ProjectRunbookItem,
   ProjectProposal,
   ProjectSeed,
   ProjectStatus,
@@ -30,6 +33,7 @@ import {
   type ProjectWeekWrite,
 } from "./project-repository";
 import { executeSqliteCreateWithReceipt, executeSqliteTransaction, type SqliteCreateReceipt, type SqliteDatabase, type SqliteStatement } from "./sqlite-article-repository";
+import type { WorkspaceFields, CheckpointChange, ProjectUpdateProposal } from "./sqlite-project-workspace";
 import { projectWeekKey, readWeekSettings, type WeekAction } from "../project-week";
 import { normalizeProjectTags } from "../project-selectors";
 
@@ -82,6 +86,12 @@ type ProjectRow = {
   completed_at: string | null;
   created_at: string;
   updated_at: string;
+  workspace_kind?: string;
+  checkpoint?: string;
+  runbook_json?: string;
+  mounted_docs_json?: string;
+  last_checked_at?: string | null;
+  last_progress_at?: string;
 };
 
 type MilestoneRow = {
@@ -375,6 +385,11 @@ export class SqliteProjectRepository implements ProjectRepository {
     await this.ensureColumn("projects", "parent_project_id", "TEXT");
     await this.ensureColumn("projects", "supports_milestone_id", "TEXT");
     await this.ensureColumn("projects", "tags_json", "TEXT NOT NULL DEFAULT '[]'");
+    await this.ensureColumn("projects", "workspace_kind", "TEXT NOT NULL DEFAULT 'goal'");
+    await this.ensureColumn("projects", "checkpoint", "TEXT NOT NULL DEFAULT ''");
+    await this.ensureColumn("projects", "runbook_json", "TEXT NOT NULL DEFAULT '[]'");
+    await this.ensureColumn("projects", "mounted_docs_json", "TEXT NOT NULL DEFAULT '[]'");
+    await this.ensureColumn("projects", "last_checked_at", "TEXT");
     await this.ensureColumn("project_milestones", "due_date", "TEXT NOT NULL DEFAULT ''");
     await this.ensureColumn("project_milestones", "predecessor_ids", "TEXT");
     await this.ensureColumn("project_tasks", "action_type", "TEXT NOT NULL DEFAULT 'organize'");
@@ -556,7 +571,11 @@ export class SqliteProjectRepository implements ProjectRepository {
       await this.initialize();
       const [rows, milestoneRows, taskRows] = await Promise.all([
         this.database.select<ProjectRow>(
-          `SELECT * FROM projects
+          `SELECT p.*, strftime('%Y-%m-%dT%H:%M:%fZ', nullif(max(coalesce(julianday(p.updated_at), 0),
+             coalesce((SELECT max(julianday(l.created_at)) FROM project_logs l WHERE l.project_id = p.id AND l.kind != 'plan_revision'
+               AND l.body NOT GLOB '调整阶段：*' AND l.body NOT GLOB '新增阶段：*' AND l.body NOT GLOB '移除阶段：*'), 0),
+             coalesce((SELECT max(julianday(t.completed_at)) FROM project_tasks t WHERE t.project_id = p.id AND t.status = 'done' AND t.deleted_at IS NULL), 0)
+           ), 0)) AS last_progress_at FROM projects p
            ORDER BY
              CASE status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END,
              sort_order ASC,
@@ -591,6 +610,7 @@ export class SqliteProjectRepository implements ProjectRepository {
         this.indexCache.set(project.id, { project, milestones, tasks });
         return {
           ...project,
+          lastProgressAt: row.last_progress_at || project.updatedAt,
           currentMilestone: milestones.find((item) => item.status === "current") ?? null,
           nextTask: tasks.find((item) => item.status === "next")
             ?? tasks.find((item) => item.status === "later" && (!item.milestoneId || milestones.some(node => node.id === item.milestoneId && node.status === "current")))
@@ -690,6 +710,36 @@ export class SqliteProjectRepository implements ProjectRepository {
     return rows.map(rowToLog);
   }
 
+  async moveStandaloneTask(taskId: string, projectId: string): Promise<void> {
+    await this.initialize();
+    const { moveStandaloneTask } = await import("./sqlite-project-workspace");
+    await moveStandaloneTask(this.database, taskId, projectId, this.now());
+    this.indexCache.clear();
+  }
+
+  async updateWorkspaceCheckpoint(change: CheckpointChange, expectedUpdatedAt: string, receipt?: SqliteCreateReceipt) {
+    await this.initialize();
+    const { updateWorkspaceCheckpoint } = await import("./sqlite-project-workspace");
+    const updatedAt = await updateWorkspaceCheckpoint(this.database, change, expectedUpdatedAt, this.now(), receipt);
+    this.indexCache.clear();
+    return updatedAt;
+  }
+
+  async applyProjectUpdateProposal(change: ProjectUpdateProposal, expectedUpdatedAt: string, receipt: SqliteCreateReceipt) {
+    await this.initialize();
+    const { applyProjectUpdateProposal } = await import("./sqlite-project-workspace");
+    const revision = await applyProjectUpdateProposal(this.database, change, expectedUpdatedAt, this.now(), receipt);
+    this.indexCache.clear();
+    return revision;
+  }
+
+  async updateWorkspaceFields(id: string, fields: WorkspaceFields, expectedUpdatedAt: string): Promise<void> {
+    await this.initialize();
+    const { updateWorkspaceFields } = await import("./sqlite-project-workspace");
+    await updateWorkspaceFields(this.database, id, fields, expectedUpdatedAt, this.now());
+    this.indexCache.clear();
+  }
+
   async saveProject(project: Project, recordGoalChange = false): Promise<Project> {
     this.indexCache.clear();
     if (!project.title.trim() || !project.outcome.trim()) {
@@ -707,6 +757,7 @@ export class SqliteProjectRepository implements ProjectRepository {
         outcome: project.outcome.trim(),
         motivation: project.motivation.trim(),
         planningMode,
+        mountedDocs: project.mountedDocs === undefined ? undefined : normalizeMountedDocs(project.mountedDocs),
         completedAt: relationship.status === "completed" ? relationship.completedAt || now : null,
         createdAt: project.createdAt || now,
         updatedAt: now,
@@ -777,6 +828,7 @@ export class SqliteProjectRepository implements ProjectRepository {
         outcome: project.outcome.trim(),
         motivation: project.motivation.trim(),
         planningMode,
+        mountedDocs: project.mountedDocs === undefined ? undefined : normalizeMountedDocs(project.mountedDocs),
         completedAt: relationship.status === "completed" ? relationship.completedAt || now : null,
         createdAt: project.createdAt || now,
         updatedAt: now,
@@ -1106,7 +1158,7 @@ export class SqliteProjectRepository implements ProjectRepository {
     }
   }
 
-  async saveTask(task: ProjectTask, expectedProjectUpdatedAt?: string, receipt?: SqliteCreateReceipt): Promise<ProjectTask> {
+  async saveTask(task: ProjectTask, expectedProjectUpdatedAt?: string, receipt?: SqliteCreateReceipt): Promise<ProjectTask & { projectUpdatedAt?: string }> {
     this.indexCache.clear();
     if (!task.title.trim()) {
       throw new ProjectRepositoryError("行动名称不能为空", "invalid_data");
@@ -1153,16 +1205,20 @@ export class SqliteProjectRepository implements ProjectRepository {
         });
       }
       statements.push(taskWriteStatement(saved));
-      if (saved.projectId) statements.push({
+      let projectUpdatedAt: string | undefined;
+      if (saved.projectId) {
+        projectUpdatedAt = expectedProjectUpdatedAt === undefined ? now : nextRevision(expectedProjectUpdatedAt, now);
+        statements.push({
           sql: "UPDATE projects SET updated_at = ? WHERE id = ?",
-          bindValues: [now, saved.projectId],
+          bindValues: [projectUpdatedAt, saved.projectId],
         });
+      }
       if (receipt) {
-        await executeSqliteCreateWithReceipt(this.database, statements, { type: "task", id: saved.id }, receipt);
+        projectUpdatedAt = await executeSqliteCreateWithReceipt(this.database, statements, { type: "task", id: saved.id }, receipt, projectUpdatedAt);
       } else {
         await executeSqliteTransaction(this.database, statements);
       }
-      return saved;
+      return projectUpdatedAt === undefined ? saved : { ...saved, projectUpdatedAt };
     } catch (error) {
       if (error instanceof ProjectRepositoryError) throw error;
       if (expectedProjectUpdatedAt !== undefined && task.projectId) {
@@ -1761,13 +1817,14 @@ export class SqliteProjectRepository implements ProjectRepository {
         }));
       });
 
+      const { runbook: _runbook, ...previousProject } = rowToProject(projectRow);
       const revision = {
         source: "deepseek_api",
         trigger,
         model: draft.model,
         tokenUsage: draft.tokenUsage,
         before: {
-          project: rowToProject(projectRow),
+          project: previousProject,
           milestones: selectedMilestoneChanges.map((change) => rowToMilestone(milestoneById.get(change.id)!)),
           tasks: selectedTaskChanges.map((change) => rowToTask(taskById.get(change.id)!)),
         },
@@ -2138,6 +2195,11 @@ function rowToProject(row: ProjectRow): Project {
     motivation: row.motivation,
     projectType: row.project_type || "main",
     planningMode: row.planning_mode || "direct",
+    workspaceKind: row.workspace_kind === "maintenance" ? "maintenance" : "goal",
+    checkpoint: row.checkpoint ?? "",
+    runbook: readRunbook(row.runbook_json),
+    mountedDocs: readMountedDocs(row.mounted_docs_json),
+    lastCheckedAt: row.last_checked_at ?? null,
     parentProjectId: row.parent_project_id || null,
     supportsMilestoneId: row.supports_milestone_id || null,
     status: row.status === "waiting" ? "paused" : row.status,
@@ -2153,6 +2215,19 @@ function rowToProject(row: ProjectRow): Project {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+function readRunbook(value: string | undefined): ProjectRunbookItem[] {
+  try {
+    const items: unknown = JSON.parse(value ?? "[]");
+    if (!Array.isArray(items)) return [];
+    return items.filter((item): item is ProjectRunbookItem => item && typeof item.id === "string"
+      && typeof item.label === "string" && typeof item.command === "string"
+      && (item.note === undefined || typeof item.note === "string")
+      && (item.privateOnly === undefined || typeof item.privateOnly === "boolean"));
+  } catch {
+    return [];
+  }
 }
 
 function rowToMilestone(row: MilestoneRow): Milestone {
@@ -2243,8 +2318,10 @@ function projectWriteStatement(project: Project, seed = false): SqliteStatement 
   return {
     sql: `INSERT INTO projects(
       id, title, outcome, motivation, project_type, planning_mode, parent_project_id, supports_milestone_id,
-      status, category, sort_order, is_draft, source_note, target_date, target_date_kind, review_date, completed_at, created_at, updated_at, tags_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, '[]'))
+      status, category, sort_order, is_draft, source_note, target_date, target_date_kind, review_date, completed_at, created_at, updated_at, tags_json,
+      workspace_kind, checkpoint, runbook_json, last_checked_at, mounted_docs_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?20, '[]'),
+      COALESCE(?21, 'goal'), COALESCE(?22, ''), COALESCE(?23, '[]'), ?24, COALESCE(?25, '[]'))
     ON CONFLICT(id) DO ${seed ? "NOTHING" : `UPDATE SET
       title = excluded.title, outcome = excluded.outcome, motivation = excluded.motivation,
       project_type = excluded.project_type, planning_mode = excluded.planning_mode, parent_project_id = excluded.parent_project_id,
@@ -2252,11 +2329,17 @@ function projectWriteStatement(project: Project, seed = false): SqliteStatement 
       status = excluded.status, category = excluded.category, sort_order = excluded.sort_order,
       is_draft = excluded.is_draft, source_note = excluded.source_note,
       target_date = excluded.target_date, target_date_kind = excluded.target_date_kind, review_date = excluded.review_date, completed_at = excluded.completed_at,
-      updated_at = excluded.updated_at, tags_json = COALESCE(?20, projects.tags_json)`}`,
+      updated_at = excluded.updated_at, tags_json = COALESCE(?20, projects.tags_json),
+      workspace_kind = COALESCE(?21, projects.workspace_kind), checkpoint = COALESCE(?22, projects.checkpoint),
+      runbook_json = COALESCE(?23, projects.runbook_json),
+      mounted_docs_json = COALESCE(?25, projects.mounted_docs_json),
+      last_checked_at = ${project.lastCheckedAt === undefined ? "projects.last_checked_at" : "excluded.last_checked_at"}`}`,
     bindValues: [project.id, project.title, project.outcome, project.motivation, project.projectType, project.planningMode,
       project.parentProjectId, project.supportsMilestoneId, project.status, project.category,
       project.sortOrder, project.isDraft ? 1 : 0, project.sourceNote, project.targetDate, projectDateKind(project.targetDate, project.targetDateKind), project.reviewDate, project.completedAt,
-      project.createdAt, project.updatedAt, project.tags === undefined ? null : JSON.stringify(normalizeProjectTags(project.tags))],
+      project.createdAt, project.updatedAt, project.tags === undefined ? null : JSON.stringify(normalizeProjectTags(project.tags)),
+      project.workspaceKind ?? null, project.checkpoint ?? null, project.runbook === undefined ? null : JSON.stringify(project.runbook), project.lastCheckedAt ?? null,
+      project.mountedDocs === undefined ? null : JSON.stringify(normalizeMountedDocs(project.mountedDocs))],
   };
 }
 

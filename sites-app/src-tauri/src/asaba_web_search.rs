@@ -27,6 +27,10 @@ struct Page {
 }
 
 pub(super) fn public_url(value: &str) -> Option<String> {
+    parse_public_url(value).map(Into::into)
+}
+
+pub(super) fn parse_public_url(value: &str) -> Option<Url> {
     let mut url = Url::parse(value).ok()?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
@@ -44,7 +48,7 @@ pub(super) fn public_url(value: &str) -> Option<String> {
         _ => return None,
     }
     url.set_fragment(None);
-    Some(url.into())
+    Some(url)
 }
 
 async fn request<T: DeserializeOwned>(
@@ -85,7 +89,8 @@ async fn request<T: DeserializeOwned>(
 #[serde(rename_all = "camelCase")]
 pub(super) struct Source {
     pub(super) url: String,
-    title: String,
+    domain: String,
+    pub(super) title: String,
     excerpt: String,
     body: Option<String>,
     date: Option<String>,
@@ -96,13 +101,17 @@ fn sources(results: Vec<Hit>, count: usize) -> Vec<Source> {
     results
         .into_iter()
         .filter_map(|hit| {
-            let url = public_url(&hit.url)?;
-            if !seen.insert(url.clone()) || hit.title.trim().is_empty() {
+            let url = parse_public_url(&hit.url)?;
+            let host = url.domain()?;
+            let domain = host.strip_prefix("www.").unwrap_or(host).to_owned();
+            let url: String = url.into();
+            if hit.title.trim().is_empty() || !seen.insert(url.clone()) {
                 return None;
             }
             let clip = crate::companion_codex::clip;
             Some(Source {
                 url,
+                domain,
                 title: clip(hit.title.trim(), 160),
                 excerpt: clip(
                     hit.summary.or(hit.snippet).as_deref().unwrap_or("").trim(),
@@ -122,10 +131,7 @@ pub(super) async fn search(
     query: &str,
     count: usize,
 ) -> Result<Vec<Source>, String> {
-    let search: Search = request(client, key, "search", json!({"query":query,"count":count}))
-        .await?
-        .ok_or("未返回搜索数据。")?;
-    let mut results = sources(search.results, count);
+    let mut results = search_links(client, key, query, count).await?;
     for source in results.iter_mut().take(3) {
         let page: Result<Option<Page>, String> =
             request(client, key, "fetch", json!({"url":source.url})).await;
@@ -138,6 +144,15 @@ pub(super) async fn search(
     Ok(results)
 }
 
+pub(super) async fn search_links(
+    client: &Client, key: &str, query: &str, count: usize,
+) -> Result<Vec<Source>, String> {
+    let search: Search = request(client, key, "search", json!({"query":query,"count":count}))
+        .await?
+        .ok_or("未返回搜索数据。")?;
+    Ok(sources(search.results, count))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,17 +160,22 @@ mod tests {
     #[test]
     fn reads_deduplicated_public_results_and_retains_search_excerpt() {
         let search: Search = serde_json::from_value(json!({"results": [
-            {"url":"https://example.org/a#first","title":"来源一","snippet":"摘要"},
-            {"url":"https://example.org/a#second","title":"重复"},
+            {"url":"https://WWW.Example.org/a#first","title":"来源一","snippet":"摘要"},
+            {"url":"https://www.example.org/a#second","title":"重复"},
             {"url":"https://project.local./no","title":"内网地址"},
             {"url":"http://127.0.0.1/","title":"地址"},
-            {"url":"https://example.org/b","title":"来源二"}
+            {"url":"https://www.example.org/b","title":"同域另一页"},
+            {"url":"https://forum.example.org/c","title":"社区"}
         ]}))
         .unwrap();
         let result = sources(search.results, 8);
-        assert_eq!(result.len(), 2);
-        assert_eq!(result[0].url, "https://example.org/a");
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[0].url, "https://www.example.org/a");
         assert_eq!(result[0].excerpt, "摘要");
         assert!(result[0].body.is_none());
+        let payload = serde_json::to_value(result).unwrap();
+        assert_eq!(payload[0]["domain"], "example.org");
+        assert_eq!(payload[1]["domain"], "example.org");
+        assert_eq!(payload[2]["domain"], "forum.example.org");
     }
 }

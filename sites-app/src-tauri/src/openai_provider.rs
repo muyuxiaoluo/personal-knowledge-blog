@@ -41,6 +41,10 @@ impl OpenAiProvider {
         self.deepseek
     }
 
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     fn credential(&self) -> Result<keyring::Entry, String> {
         let account = if self.deepseek {
             "deepseek_api_key".to_owned()

@@ -1,8 +1,8 @@
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqliteConnection};
-use std::time::Duration;
-use tauri::{Emitter, Manager};
+use std::{sync::Arc, time::Duration};
+use tauri::{Emitter, Listener, Manager};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_sql::DbInstances;
 
@@ -18,6 +18,12 @@ struct HealthReminderPreferences {
     time: String,
 }
 
+impl HealthReminderPreferences {
+    fn due(&self, time: &str) -> bool {
+        self.enabled && valid_reminder_time(&self.time) && time >= self.time.as_str()
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HealthReminderPayload {
@@ -31,49 +37,72 @@ struct PendingHealthReminder {
 }
 
 pub(crate) fn start_health_reminder_monitor(app: tauri::AppHandle) {
+    let changed = Arc::new(tokio::sync::Notify::new());
+    let wake = changed.clone();
+    app.listen("health-reminder-preferences-changed", move |_| wake.notify_one());
     tauri::async_runtime::spawn(async move {
         // The frontend creates and migrates the local database during startup.
         tokio::time::sleep(Duration::from_secs(10)).await;
+        let mut completed = None;
+        let mut cached_day = None;
+        let mut preferences = None;
         loop {
-            if let Err(error) = check_health_reminder(&app).await {
-                eprintln!("[health-reminder] {error}");
+            let now = Local::now();
+            let day = now.date_naive();
+            if cached_day != Some(day) {
+                preferences = None;
+                cached_day = Some(day);
             }
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            if completed != Some(day) {
+                match check_health_reminder(&app, &mut preferences, now).await {
+                    Ok(true) => completed = Some(day),
+                    Ok(false) => {}
+                    Err(error) => eprintln!("[health-reminder] {error}"),
+                }
+            }
+            if tokio::time::timeout(Duration::from_secs(60), changed.notified())
+                .await
+                .is_ok()
+            {
+                preferences = None;
+            }
         }
     });
 }
 
-async fn check_health_reminder(app: &tauri::AppHandle) -> Result<(), String> {
+async fn check_health_reminder(
+    app: &tauri::AppHandle,
+    preferences: &mut Option<HealthReminderPreferences>,
+    now: chrono::DateTime<Local>,
+) -> Result<bool, String> {
+    let time = now.format("%H:%M").to_string();
+    if preferences.as_ref().is_some_and(|value| !value.due(&time)) {
+        return Ok(false);
+    }
     let databases = app.state::<DbInstances>();
     let Some(mut connection) = crate::database::acquire(&databases)
         .await
         .map_err(|error| format!("无法读取提醒资料库：{error}"))?
     else {
-        return Ok(());
+        return Ok(false);
     };
-    let preference_json = sqlx::query("SELECT value FROM app_meta WHERE key = ? LIMIT 1")
+    let value = sqlx::query_scalar::<_, String>("SELECT value FROM app_meta WHERE key = ? LIMIT 1")
         .bind(HEALTH_REMINDER_KEY)
         .fetch_optional(&mut *connection)
         .await
-        .map_err(|error| format!("无法读取提醒设置：{error}"))?
-        .and_then(|row| row.try_get::<String, _>("value").ok());
-    let Some(preference_json) = preference_json else {
-        return Ok(());
-    };
-    let preferences = serde_json::from_str::<HealthReminderPreferences>(&preference_json)
-        .unwrap_or_else(|_| HealthReminderPreferences {
+        .map_err(|error| format!("无法读取提醒设置：{error}"))?;
+    let value = value
+        .and_then(|json| serde_json::from_str::<HealthReminderPreferences>(&json).ok())
+        .unwrap_or_else(|| HealthReminderPreferences {
             enabled: false,
             time: default_reminder_time(),
         });
-    if !preferences.enabled || !valid_reminder_time(&preferences.time) {
-        return Ok(());
+    let due = value.due(&time);
+    *preferences = Some(value);
+    if !due {
+        return Ok(false);
     }
-
-    let now = Local::now();
     let today = now.format("%Y-%m-%d").to_string();
-    if now.format("%H:%M").to_string() < preferences.time {
-        return Ok(());
-    }
     let last_date = sqlx::query("SELECT value FROM app_meta WHERE key = ? LIMIT 1")
         .bind(HEALTH_REMINDER_LAST_DATE_KEY)
         .fetch_optional(&mut *connection)
@@ -81,7 +110,7 @@ async fn check_health_reminder(app: &tauri::AppHandle) -> Result<(), String> {
         .map_err(|error| format!("无法读取提醒状态：{error}"))?
         .and_then(|row| row.try_get::<String, _>("value").ok());
     if last_date.as_deref() == Some(today.as_str()) {
-        return Ok(());
+        return Ok(true);
     }
 
     let row = sqlx::query(
@@ -97,13 +126,13 @@ async fn check_health_reminder(app: &tauri::AppHandle) -> Result<(), String> {
     if !sleep_missing && !activity_missing {
         clear_pending_reminder(&mut connection).await?;
         save_last_reminder_date(&mut connection, &today).await?;
-        return Ok(());
+        return Ok(true);
     }
     let body = reminder_body(sleep_missing, activity_missing);
     save_pending_reminder(&mut connection, &today, body).await?;
     dispatch_health_reminder(app, body)?;
     save_last_reminder_date(&mut connection, &today).await?;
-    Ok(())
+    Ok(true)
 }
 
 async fn save_pending_reminder(

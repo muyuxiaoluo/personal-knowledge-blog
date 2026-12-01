@@ -1652,7 +1652,7 @@ export function DesktopWorkbench({
         else if (action.kind === "open_settings") await switchSection("settings");
       }} /></Suspense>
 
-      <Suspense fallback={<section className="workspace-page-loading"><span>个人工作台</span><strong>正在打开这一页…</strong></section>}>
+      <Suspense fallback={<section className="workspace-page-loading"><span>浅羽（Asaba）</span><strong>正在打开这一页…</strong></section>}>
       {(documentMode || section === "notes") && <NotesStyles />}
       {documentMode ? (
         <section className="document-stage">
@@ -2350,7 +2350,7 @@ function SettingsPage({ displayName, avatarDataUrl, themeId, fontPresetId, backi
             </button>
             <div>
               <strong>{autostartBusy ? "正在保存…" : autostartOn ? "已开启" : "已关闭"}</strong>
-              <small>开启后，电脑开机登录时会自动启动个人工作台并停留在系统托盘。</small>
+              <small>开启后，电脑开机登录时会自动启动浅羽并停留在系统托盘。</small>
             </div>
           </div>
           <p className="settings-toggle-message" id="settings-autostart-message" role="status">{autostartMessage}</p>

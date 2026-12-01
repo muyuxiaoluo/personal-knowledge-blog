@@ -30,10 +30,15 @@ pub(crate) fn start_focus_reminder_monitor(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(10)).await;
         loop {
-            if let Err(error) = check_focus_reminder(&app).await {
-                eprintln!("[focus-reminder] {error}");
-            }
-            tokio::time::sleep(Duration::from_secs(15)).await;
+            let delay = match check_focus_reminder(&app).await {
+                Ok(false) => 60,
+                Ok(true) => 15,
+                Err(error) => {
+                    eprintln!("[focus-reminder] {error}");
+                    15
+                }
+            };
+            tokio::time::sleep(Duration::from_secs(delay)).await;
         }
     });
 }
@@ -72,18 +77,18 @@ async fn save_last(
     Ok(())
 }
 
-async fn check_focus_reminder(app: &tauri::AppHandle) -> Result<(), String> {
+async fn check_focus_reminder(app: &tauri::AppHandle) -> Result<bool, String> {
     let databases = app.state::<DbInstances>();
     let Some(mut connection) = crate::database::acquire(&databases)
         .await
         .map_err(|error| error.to_string())?
     else {
-        return Ok(());
+        return Ok(false);
     };
     let row = sqlx::query("SELECT id, label, started_at FROM focus_sessions WHERE ended_at IS NULL ORDER BY started_at DESC LIMIT 1")
         .fetch_optional(&mut *connection).await.map_err(|e| e.to_string())?;
     let Some(row) = row else {
-        return Ok(());
+        return Ok(false);
     };
     let session_id: String = row.try_get("id").map_err(|e| e.to_string())?;
     let label: String = row.try_get("label").map_err(|e| e.to_string())?;
@@ -114,10 +119,11 @@ async fn check_focus_reminder(app: &tauri::AppHandle) -> Result<(), String> {
     }
     let now = Utc::now().timestamp();
     if !reminder_due(started_at, last.as_ref(), &session_id, minutes, now) {
-        return Ok(());
+        return Ok(true);
     }
     // Persist the schedule before dispatch so restarting or a hidden window does not repeat a toast.
     save_last(&mut connection, session_id.clone(), now, true).await?;
+    drop(connection);
     let body = format!(
         "你仍在投入「{}」，已持续 {} 分钟。可以直接继续或暂停；忘记暂停时请选择「刚才已结束」。",
         label,
@@ -135,7 +141,7 @@ async fn check_focus_reminder(app: &tauri::AppHandle) -> Result<(), String> {
     if let Err(error) = &result {
         let _ = app.emit("focus-reminder-error", error.clone());
     }
-    result.map(|_| ())
+    result.map(|_| true)
 }
 
 fn dispatch_system_reminder(

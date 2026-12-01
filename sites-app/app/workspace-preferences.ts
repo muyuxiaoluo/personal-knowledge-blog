@@ -44,7 +44,7 @@ export function normalizeDisplayName(value: string) {
 
 export function workspaceTitle(displayName: string) {
   const normalized = normalizeDisplayName(displayName);
-  return normalized || "个人工作台";
+  return normalized || "浅羽（Asaba）";
 }
 
 export function normalizeAvatarDataUrl(value: string) {

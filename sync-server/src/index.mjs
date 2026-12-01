@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createSyncServer } from "./app.mjs";
 import { SyncDatabase } from "./database.mjs";
+import { mobileChatConfig } from "./mobile-chat.mjs";
 
 const port = Number(process.env.PORT || 8787);
 const dataDir = process.env.DATA_DIR || path.resolve("data");
@@ -30,6 +31,7 @@ const server = createSyncServer({
   authSecret,
   trustProxy,
   allowedOrigins: corsAllowedOrigins,
+  mobileChat: mobileChatConfig(),
 });
 const maintenanceInterval = setInterval(() => runMaintenance(), 6 * 60 * 60 * 1000);
 maintenanceInterval.unref();

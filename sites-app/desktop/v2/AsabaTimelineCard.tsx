@@ -37,7 +37,9 @@ export default function AsabaTimelineCard() {
       if (active) setError(typeof reason === "string" ? reason : "无法读取窗口时间轴。");
     });
     refresh();
-    const timer = expanded && timeline?.enabled ? window.setInterval(refresh, 5000) : undefined;
+    const timer = expanded && timeline?.enabled ? window.setInterval(() => {
+      if (!document.hidden) refresh();
+    }, 5000) : undefined;
     return () => {
       active = false;
       if (timer !== undefined) clearInterval(timer);

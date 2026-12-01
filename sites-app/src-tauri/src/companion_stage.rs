@@ -1,6 +1,9 @@
 use serde::Serialize;
 use std::{
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
     time::{Duration, Instant},
 };
 use tauri::{Emitter, Manager, PhysicalPosition, WebviewWindow};
@@ -12,6 +15,7 @@ const MARGIN: f64 = 6.;
 const PANEL_MAX: (f64, f64) = (350., 466.);
 const HOME: (f64, f64) = (286., 167.);
 const SMALLTALK: (f64, f64) = (176., 60.);
+const HEARTBEAT_BUBBLE: (f64, f64) = (248., 84.);
 
 #[cfg(windows)]
 const CANVAS: (f64, f64) = (
@@ -27,9 +31,17 @@ pub(super) fn initial_size() -> (f64, f64) {
 }
 
 pub(super) fn initialize(pet: &WebviewWindow) {
-    if let Ok(mut scene) = pet.state::<PetStage>().0.lock() {
+    let stage = pet.state::<PetStage>();
+    if let Ok(mut scene) = stage.scene.lock() {
         *scene = Scene::default();
     }
+    stage.set_visible(false);
+    let app = pet.app_handle().clone();
+    pet.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            app.state::<PetStage>().set_visible(false);
+        }
+    });
     #[cfg(windows)]
     if let Ok(hwnd) = pet.hwnd() {
         use windows::Win32::Foundation::HWND;
@@ -67,9 +79,10 @@ struct Layout {
 
 struct Scene {
     placed: bool,
-    visible: bool,
+    sleeping: bool,
     expanded: bool,
     speech: bool,
+    speech_interactive: bool,
     #[cfg(windows)]
     ignore_cursor: bool,
     layout: Layout,
@@ -89,9 +102,10 @@ impl Default for Scene {
         let now = Instant::now();
         Self {
             placed: false,
-            visible: false,
+            sleeping: true,
             expanded: false,
             speech: false,
+            speech_interactive: false,
             #[cfg(windows)]
             ignore_cursor: false,
             layout: Layout::default(),
@@ -109,13 +123,35 @@ impl Default for Scene {
     }
 }
 #[derive(Default)]
-pub(crate) struct PetStage(Mutex<Scene>);
+pub(crate) struct PetStage {
+    scene: Mutex<Scene>,
+    visible: AtomicBool,
+    visibility_changed: tokio::sync::Notify,
+}
+
+impl PetStage {
+    pub(crate) fn is_visible(&self) -> bool {
+        self.visible.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn blocks_heartbeat(&self) -> bool {
+        self.scene.lock().map_or(true, |scene| scene.expanded || scene.busy)
+    }
+
+    fn set_visible(&self, visible: bool) {
+        if self.visible.swap(visible, Ordering::AcqRel) != visible {
+            self.visibility_changed.notify_one();
+        }
+    }
+}
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Presentation {
     expanded: bool,
     speech: bool,
+    speech_interactive: bool,
+    sleeping: bool,
     layout: Layout,
     direction: i32,
     walking: bool,
@@ -127,6 +163,8 @@ impl Scene {
         Presentation {
             expanded: self.expanded,
             speech: self.speech,
+            speech_interactive: self.speech_interactive,
+            sleeping: self.sleeping,
             layout: self.layout,
             direction: 1,
             walking: false,
@@ -140,12 +178,15 @@ impl Scene {
         self.next_idle = Instant::now() + Duration::from_secs(30);
     }
 
-    #[cfg(windows)]
     fn bubble_size(&self) -> Option<(f64, f64)> {
         if self.expanded {
             Some((self.layout.bubble_width, self.layout.bubble_height))
         } else {
-            self.speech.then_some(SMALLTALK)
+            self.speech.then_some(if self.speech_interactive {
+                HEARTBEAT_BUBBLE
+            } else {
+                SMALLTALK
+            })
         }
     }
 }
@@ -168,7 +209,10 @@ struct Canvas {
 }
 
 #[cfg(windows)]
-fn fit_canvas(anchor: (f64, f64), work: Area, scale: f64) -> Canvas {
+fn fit_canvas(anchor: (f64, f64), work: Area, scale: f64) -> Result<Canvas, String> {
+    if !valid_scale(scale) || !valid_area(work) || !anchor.0.is_finite() || !anchor.1.is_finite() {
+        return Err("桌宠工作区暂不可用。".into());
+    }
     let right = work.left + work.width;
     let bottom = work.top + work.height;
     let width = CANVAS.0.min(work.width);
@@ -182,10 +226,10 @@ fn fit_canvas(anchor: (f64, f64), work: Area, scale: f64) -> Canvas {
     } else {
         px - MARGIN
     }
-    .clamp(work.left, right - width);
-    let top = (py + PET_H + MARGIN - height).clamp(work.top, bottom - height);
+    .clamp(work.left, (right - width).max(work.left));
+    let top = (py + PET_H + MARGIN - height).clamp(work.top, (bottom - height).max(work.top));
     let origin = physical_origin((left, top), scale);
-    Canvas {
+    Ok(Canvas {
         origin,
         scale,
         layout_area: Area {
@@ -195,7 +239,20 @@ fn fit_canvas(anchor: (f64, f64), work: Area, scale: f64) -> Canvas {
             height,
         },
         anchor: (px - origin.x as f64 / scale, py - origin.y as f64 / scale),
-    }
+    })
+}
+
+fn valid_scale(scale: f64) -> bool {
+    scale.is_finite() && scale > 0.
+}
+
+fn valid_area(work: Area) -> bool {
+    work.left.is_finite()
+        && work.top.is_finite()
+        && work.width > 0.
+        && work.height > 0.
+        && (work.left + work.width).is_finite()
+        && (work.top + work.height).is_finite()
 }
 
 #[cfg(windows)]
@@ -267,6 +324,9 @@ fn position(
 ) -> Result<(), String> {
     let current = pet.outer_position().map_err(|error| error.to_string())?;
     let previous_scale = pet.scale_factor().map_err(|error| error.to_string())?;
+    if !valid_scale(previous_scale) {
+        return Err("桌宠窗口缩放比例暂不可用。".into());
+    }
     let previous_x = current.x as f64 + scene.layout.pet_x * previous_scale;
     let previous_y = current.y as f64 + scene.layout.pet_y * previous_scale;
     let monitor = if scene.placed {
@@ -283,12 +343,18 @@ fn position(
     .ok_or("找不到浅羽所在的屏幕。")?;
     let scale = monitor.scale_factor();
     let work = monitor.work_area();
+    if !valid_scale(scale) || work.size.width == 0 || work.size.height == 0 {
+        return Err("桌宠工作区暂不可用。".into());
+    }
     let area = Area {
         left: work.position.x as f64 / scale,
         top: work.position.y as f64 / scale,
         width: work.size.width as f64 / scale,
         height: work.size.height as f64 / scale,
     };
+    if !valid_area(area) {
+        return Err("桌宠工作区暂不可用。".into());
+    }
     let anchor = if scene.placed {
         (previous_x / scale, previous_y / scale)
     } else {
@@ -299,7 +365,7 @@ fn position(
     };
     #[cfg(windows)]
     let (origin, layout, canvas) = {
-        let canvas = fit_canvas(anchor, area, scale);
+        let canvas = fit_canvas(anchor, area, scale)?;
         (canvas.origin, canvas.layout(bubble, scene.speech), canvas)
     };
     #[cfg(not(windows))]
@@ -351,37 +417,43 @@ pub(super) fn show(
     let handle = app.clone();
     app.run_on_main_thread(move || {
         let stage = handle.state::<PetStage>();
-        let Ok(mut scene) = stage.0.lock() else {
+        let Ok(mut scene) = stage.scene.lock() else {
             return;
         };
         let change = scene.expanded != expanded || !scene.placed || scene.speech;
         scene.expanded = expanded;
         scene.speech = false;
-        scene.visible = visible;
+        scene.speech_interactive = false;
         scene.reset_idle();
         if change {
             let _ = reflow(&pet, &mut scene, expanded.then_some(HOME));
         }
-        if visible {
+        let visibility_result = if visible {
             #[cfg(windows)]
             crate::developer_mode::record(if expanded {
                 "pet_expanded"
             } else {
                 "pet_shown"
             });
-            let _ = pet.show();
-            if expanded {
+            let result = pet.show();
+            if expanded && result.is_ok() {
                 let _ = pet.set_focus();
             }
+            result
         } else {
             #[cfg(windows)]
             crate::developer_mode::record("pet_hidden");
-            let _ = pet.hide();
+            pet.hide()
+        };
+        let actual = pet
+            .is_visible()
+            .unwrap_or_else(|_| if visibility_result.is_ok() { visible } else { stage.is_visible() });
+        if actual && scene.sleeping && stage.is_visible() {
+            stage.visibility_changed.notify_one();
         }
-        if let Ok(actual) = pet.is_visible() {
-            scene.visible = actual;
-            let _ = handle.emit_to("main", "companion-visibility", actual);
-        }
+        stage.set_visible(actual);
+        scene.sleeping = !actual;
+        let _ = handle.emit_to("main", "companion-visibility", actual);
         scene.emit(&pet);
         if dictate {
             let _ = pet.emit("asaba-voice-shortcut", ());
@@ -398,6 +470,7 @@ pub(crate) async fn asaba_stage(
     busy: Option<bool>,
     reduced_motion: Option<bool>,
     speech: Option<bool>,
+    speech_interactive: Option<bool>,
 ) -> Result<Presentation, String> {
     super::asaba::pet_window(&window)?;
     let app = window.app_handle().clone();
@@ -406,7 +479,7 @@ pub(crate) async fn asaba_stage(
     app.run_on_main_thread(move || {
         let result = (|| {
             let stage = handle.state::<PetStage>();
-            let mut scene = stage.0.lock().map_err(|_| "浅羽状态暂不可用。")?;
+            let mut scene = stage.scene.lock().map_err(|_| "浅羽状态暂不可用。")?;
             if let Some(busy) = busy {
                 scene.busy = busy;
             }
@@ -416,13 +489,15 @@ pub(crate) async fn asaba_stage(
             if scene.busy || scene.reduced_motion {
                 scene.reset_idle();
             }
-            if let Some(speech) = speech {
-                let speech = speech && !scene.expanded && scene.visible && !scene.busy;
-                if speech != scene.speech {
-                    scene.speech = speech;
-                    if scene.placed {
-                        reflow(&window, &mut scene, speech.then_some(SMALLTALK))?;
-                    }
+            let speech = speech.unwrap_or(scene.speech)
+                && !scene.expanded && stage.is_visible() && !scene.busy;
+            let interactive = speech && speech_interactive.unwrap_or(scene.speech_interactive);
+            if (speech, interactive) != (scene.speech, scene.speech_interactive) {
+                scene.speech = speech;
+                scene.speech_interactive = interactive;
+                if scene.placed {
+                    let size = scene.bubble_size();
+                    reflow(&window, &mut scene, size)?;
                 }
             }
             if let (true, Some(width), Some(height)) = (scene.expanded, width, height) {
@@ -448,44 +523,54 @@ pub(crate) async fn asaba_stage(
 }
 
 #[cfg(windows)]
-fn foreground_blocks_walk() -> bool {
+pub(crate) fn foreground_blocks_walk() -> bool {
     use windows_sys::Win32::UI::Shell::{
         SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
     };
     let mut state = 0;
-    if unsafe { SHQueryUserNotificationState(&mut state) } >= 0
+    (unsafe { SHQueryUserNotificationState(&mut state) >= 0 })
         && matches!(state, QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
-    {
-        return true;
-    }
-    let activity = crate::work_observer_screen::activity();
-    !activity.available || activity.idle_seconds >= 180
 }
 
 #[cfg(windows)]
-fn accepts_pointer(layout: Layout, expanded: bool, (x, y): (f64, f64)) -> bool {
+fn accepts_pointer(layout: Layout, expanded: bool, speech_interactive: bool, (x, y): (f64, f64)) -> bool {
     let over_pet = ((x - layout.pet_x - PET_W / 2.) / (PET_W * 0.47)).powi(2)
         + ((y - layout.pet_y - PET_H / 2.) / (PET_H * 0.52)).powi(2)
         <= 1.;
-    let over_panel = expanded
-        && x >= layout.bubble_x - GAP
-        && x <= layout.bubble_x + layout.bubble_width + GAP
+    let padding = if expanded { GAP } else { 0. };
+    let over_panel = (expanded || speech_interactive)
+        && x >= layout.bubble_x - padding
+        && x <= layout.bubble_x + layout.bubble_width + padding
         && y >= layout.bubble_y
         && y <= layout.bubble_y + layout.bubble_height;
     over_pet || over_panel
 }
 
 #[cfg(windows)]
-fn tick(app: &tauri::AppHandle) {
+fn tick(app: &tauri::AppHandle, sleeping: bool) {
     let Some(pet) = app.get_webview_window("companion") else {
         return;
     };
     let stage = app.state::<PetStage>();
-    let Ok(mut scene) = stage.0.lock() else {
+    let Ok(mut scene) = stage.scene.lock() else {
         return;
     };
-    if !scene.visible || !scene.placed {
+    if !stage.is_visible() {
         return;
+    }
+    if scene.sleeping != sleeping {
+        scene.sleeping = sleeping;
+        scene.emit(&pet);
+    }
+    if sleeping {
+        return;
+    }
+    if !scene.placed {
+        let bubble = scene.bubble_size().or_else(|| scene.expanded.then_some(HOME));
+        if position(&pet, &mut scene, bubble).is_err() {
+            return;
+        }
+        scene.emit(&pet);
     }
     let now = Instant::now();
     if now >= scene.next_mood_check {
@@ -513,6 +598,9 @@ fn tick(app: &tauri::AppHandle) {
     ) else {
         return;
     };
+    if !valid_scale(scale) {
+        return;
+    }
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
     // Refit only after an actual move or DPI change so the panel can still fit
     // on either side of the character when dragging it between screen edges.
@@ -533,8 +621,7 @@ fn tick(app: &tauri::AppHandle) {
         (cursor.x - origin.x as f64) / scale,
         (cursor.y - origin.y as f64) / scale,
     );
-    // Idle smalltalk and the transparent canvas are both passive.
-    let ignore = !accepts_pointer(scene.layout, scene.expanded, point);
+    let ignore = !accepts_pointer(scene.layout, scene.expanded, scene.speech_interactive, point);
     if scene.ignore_cursor != ignore {
         if pet.set_ignore_cursor_events(ignore).is_ok() {
             scene.ignore_cursor = ignore;
@@ -562,23 +649,66 @@ fn tick(app: &tauri::AppHandle) {
     scene.emit(&pet);
 }
 
+#[cfg(windows)]
+const IDLE_POLL: Duration = Duration::from_millis(750);
+
+#[cfg(windows)]
+fn poll_delay(visible: bool, available: bool, idle_seconds: u32) -> Option<Duration> {
+    visible.then_some(if available && idle_seconds < 30 {
+        Duration::from_millis(75)
+    } else {
+        IDLE_POLL
+    })
+}
+
 pub(crate) fn start(app: tauri::AppHandle) {
     #[cfg(windows)]
     tauri::async_runtime::spawn(async move {
+        use crate::work_observer_screen::{desktop_available, input_idle_seconds};
+
+        let app = std::sync::Arc::new(app);
+        let stage = app.state::<PetStage>();
+        let mut desktop = false;
+        let mut next_desktop_check = Instant::now();
+        let mut reported_sleeping = None;
         loop {
-            let handle = app.clone();
-            let (done, finished) = tokio::sync::oneshot::channel();
-            if app
-                .run_on_main_thread(move || {
-                    tick(&handle);
-                    let _ = done.send(());
-                })
-                .is_err()
-            {
-                break;
+            while !stage.is_visible() {
+                stage.visibility_changed.notified().await;
+                next_desktop_check = Instant::now();
+                reported_sleeping = None;
             }
-            let _ = finished.await;
-            tokio::time::sleep(Duration::from_millis(75)).await;
+            let now = Instant::now();
+            if now >= next_desktop_check {
+                desktop = desktop_available();
+                next_desktop_check = now + IDLE_POLL;
+            }
+            let available = desktop;
+            let Some(delay) = poll_delay(stage.is_visible(), available, input_idle_seconds()) else {
+                continue;
+            };
+            let sleeping = delay == IDLE_POLL;
+            if !sleeping || reported_sleeping != Some(sleeping) {
+                let handle = app.clone();
+                let (done, finished) = tokio::sync::oneshot::channel();
+                if app
+                    .run_on_main_thread(move || {
+                        tick(&handle, sleeping);
+                        let _ = done.send(());
+                    })
+                    .is_err()
+                    || finished.await.is_err()
+                {
+                    break;
+                }
+                reported_sleeping = Some(sleeping);
+            }
+            if tokio::time::timeout(delay, stage.visibility_changed.notified())
+                .await
+                .is_ok()
+            {
+                next_desktop_check = Instant::now();
+                reported_sleeping = None;
+            }
         }
     });
     #[cfg(not(windows))]
@@ -588,6 +718,44 @@ pub(crate) fn start(app: tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn fixed_canvas_rejects_invalid_monitor_geometry() {
+        let work = Area {
+            left: -1920.,
+            top: 0.,
+            width: 1920.,
+            height: 1080.,
+        };
+        for scale in [0., -1., f64::NAN, f64::INFINITY] {
+            assert!(fit_canvas((0., 0.), work, scale).is_err());
+        }
+        for work in [Area { width: 0., ..work }, Area { height: 0., ..work }] {
+            assert!(fit_canvas((0., 0.), work, 1.).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stage_waits_for_visibility_and_slows_only_while_inactive() {
+        tauri::async_runtime::block_on(async {
+            let stage = PetStage::default();
+            assert_eq!(poll_delay(stage.is_visible(), true, 0), None);
+            stage.set_visible(true);
+            stage.visibility_changed.notified().await;
+            assert_eq!(
+                poll_delay(stage.is_visible(), true, 29),
+                Some(Duration::from_millis(75))
+            );
+            assert_eq!(poll_delay(stage.is_visible(), true, 30), Some(IDLE_POLL));
+            assert_eq!(poll_delay(stage.is_visible(), false, 0), Some(IDLE_POLL));
+            stage.set_visible(false);
+            stage.visibility_changed.notified().await;
+            assert_eq!(poll_delay(stage.is_visible(), false, 30), None);
+        });
+    }
+
     #[test]
     fn bubble_keeps_character_anchor_and_switches_side_at_screen_edges() {
         let area = Area {
@@ -634,7 +802,7 @@ mod tests {
             height: 1080.,
         };
         for (anchor, left) in [((-1920., 0.), false), ((-140., 920.), true)] {
-            let canvas = fit_canvas(anchor, area, 1.25);
+            let canvas = fit_canvas(anchor, area, 1.25).unwrap();
             let origin = (
                 canvas.origin.x as f64 / canvas.scale,
                 canvas.origin.y as f64 / canvas.scale,
@@ -653,14 +821,28 @@ mod tests {
             }
             let pet = (hidden.pet_x + PET_W / 2., hidden.pet_y + PET_H / 2.);
             let panel_point = (panel.bubble_x + 12., panel.bubble_y + 12.);
-            assert!(accepts_pointer(hidden, false, pet));
-            assert!(accepts_pointer(panel, true, panel_point));
+            assert!(accepts_pointer(hidden, false, false, pet));
+            assert!(accepts_pointer(panel, true, false, panel_point));
             assert!(!accepts_pointer(
                 speech,
                 false,
+                false,
                 (speech.bubble_x + 12., speech.bubble_y + 12.)
             ));
-            assert!(!accepts_pointer(hidden, false, panel_point));
+            assert!(!accepts_pointer(hidden, false, false, panel_point));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn accepts_pointer_only_for_interactive_collapsed_bubbles() {
+        let layout = Layout {
+            pet_x: 20., pet_y: 20., bubble_x: 180., bubble_y: 10.,
+            bubble_width: HEARTBEAT_BUBBLE.0, bubble_height: HEARTBEAT_BUBBLE.1,
+            ..Layout::default()
+        };
+        assert!(accepts_pointer(layout, false, true, (190., 20.)));
+        assert!(!accepts_pointer(layout, false, false, (190., 20.)));
+        assert!(!accepts_pointer(layout, false, true, (179., 20.)));
     }
 }

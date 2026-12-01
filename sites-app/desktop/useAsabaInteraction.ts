@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type PointerEvent } from "react";
 
 type Reaction = "watch" | "greet" | "pat" | "none";
 
-export function useAsabaInteraction() {
+export function useAsabaInteraction(onPointerChange: () => void) {
   const follow = useRef<HTMLSpanElement>(null);
   const [reaction, setReaction] = useState<Reaction>("none");
   const [resting, setResting] = useState(false);
@@ -14,7 +14,9 @@ export function useAsabaInteraction() {
   const stroke = useRef({ x: 0, direction: 0, distance: 0, turns: 0, lastPat: 0 });
 
   function updateTarget(x: number, y: number) {
+    if (point.current.x === x && point.current.y === y) return;
     point.current = { x, y };
+    onPointerChange();
   }
 
   function resetTarget() {

@@ -1,4 +1,17 @@
-@layer pages.asaba {
+@layer asaba {
+  .asaba-v2-composer-add { position: relative; flex: 0 0 auto; }
+  .asaba-v2-composer-add > .ui-button { font-size: 24px; font-weight: 400; }
+  .asaba-v2-composer-menu {
+    position: absolute; bottom: calc(100% + 12px); left: 0; z-index: 50;
+    display: grid; gap: 4px; min-width: 242px; padding: 7px;
+    background: var(--v2-surface, #ffffff); border: 1px solid var(--v2-border, #dee6f2);
+    border-radius: 14px; box-shadow: 0 8px 28px rgba(31, 42, 68, 0.08);
+  }
+  .asaba-v2-composer-menu .ui-button { justify-content: flex-start; text-align: left; }
+  .asaba-v2-composer-menu small { margin-left: auto; font-size: 10px; color: var(--v2-muted); }
+  .asaba-v2-attachment-chip.asaba-v2-folder-chip { background: var(--v2-accent-soft); border-color: var(--v2-border-strong); color: var(--v2-accent-ink); }
+  .asaba-v2-composer-media-status { position: absolute; bottom: calc(100% + 8px); left: 0; white-space: nowrap; font-size: 12px; color: var(--v2-accent-ink); }
+  .asaba-v2-bound-folder { margin: 0 16px 12px; padding: 8px 10px; background: var(--v2-accent-soft); color: var(--v2-accent-ink); border-radius: 8px; font-size: 12px; overflow-wrap: anywhere; }
   @keyframes asaba-v2-float {
     0%, 100% { transform: translateY(0); }
     50% { transform: translateY(-6px); }
@@ -28,25 +41,38 @@
   }
 
   .asaba-v2-shell {
-    --v2-bg: #f8f6f2;
-    --v2-sidebar: #f2efe9;
+    --v2-bg: #f4f7fc;
+    --v2-sidebar: #f0f5fd;
+    --v2-sidebar-gradient: linear-gradient(180deg, #fbfcff 0%, #f0f5fd 55%, #dce8fa 100%);
     --v2-surface: #ffffff;
-    --v2-soft: #f5f3ee;
-    --v2-border: #e6e0d6;
-    --v2-ink: #272522;
-    --v2-muted: #767067;
-    --v2-accent: #4b7bec;
-    --v2-accent-hover: #3968d8;
-    --v2-accent-soft: #ebf2ff;
-    --v2-accent-ink: #2c5cc5;
-    --v2-warm: #d99b43;
-    --v2-success: #2f7d57;
-    --v2-success-soft: #e9f6ef;
-    --v2-danger: #b54747;
-    --v2-danger-soft: #fdf0f0;
-    --v2-shadow: 0 10px 28px rgba(48, 39, 28, 0.06);
+    --v2-soft: #f1f5fb;
+    --v2-border: #dee6f2;
+    --v2-border-strong: #c9d6ea;
+    --v2-ink: #18223a;
+    --v2-muted: #5a6680;
+    --v2-faint: #98a3b8;
+    --v2-accent: #3f6fd8;
+    --v2-accent-hover: #325dc0;
+    --v2-accent-soft: #e8f0fd;
+    --v2-accent-ink: #2b55b3;
+    --v2-frost: #a9c7f2;
+    --v2-warm: #d4a24c;
+    --v2-warm-soft: #fbf3e2;
+    --v2-warm-ink: #9a6b1e;
+    --v2-cream: #f8f1e6;
+    --v2-cream-border: #eadfcc;
+    --v2-blush: #f2a7b6;
+    --v2-blush-soft: #fdeef1;
+    --v2-blush-ink: #c4566c;
+    --v2-success: #2f8f6b;
+    --v2-success-soft: #e6f5ee;
+    --v2-danger: #c8545a;
+    --v2-danger-soft: #fdeff0;
+    --v2-shadow: 0 1px 2px rgba(31, 42, 68, 0.04), 0 8px 24px rgba(63, 111, 216, 0.06);
+    --v2-r-card: 20px;
+    --v2-r-ctl: 12px;
 
-    /* Align shared DesktopControls tokens with Style A */
+    /* Align shared DesktopControls tokens with 晨雾羽光 */
     --ui-ink: var(--v2-ink);
     --ui-muted: var(--v2-muted);
     --ui-border: var(--v2-border);
@@ -55,6 +81,7 @@
     --ui-primary: var(--v2-accent);
     --ui-primary-hover: var(--v2-accent-hover);
     --ui-radius: 12px;
+    --ui-focus: rgba(63, 111, 216, 0.22);
 
     display: grid;
     grid-template-columns: 272px minmax(0, 1fr);
@@ -67,6 +94,34 @@
     line-height: 1.6;
   }
 
+  /* 晨雾羽光 · 按钮三级（胶囊形） */
+  .asaba-v2-shell :where(.ui-button) {
+    border-radius: 999px;
+  }
+
+  .asaba-v2-shell :where(.ui-button--secondary) {
+    border-color: var(--v2-border-strong);
+  }
+
+  .asaba-v2-shell :where(.ui-button--secondary:hover:not(:disabled)) {
+    border-color: var(--v2-accent);
+    background: var(--v2-surface);
+    color: var(--v2-accent);
+  }
+
+  .asaba-v2-shell :where(.ui-button--primary) {
+    box-shadow: 0 2px 8px rgba(63, 111, 216, 0.25);
+  }
+
+  .asaba-v2-shell :where(.ui-button--ghost) {
+    color: var(--v2-muted);
+  }
+
+  .asaba-v2-shell :where(.ui-button--ghost:hover:not(:disabled)) {
+    color: var(--v2-accent);
+    background: var(--v2-accent-soft);
+  }
+
   /* Sidebar */
   .asaba-v2-sidebar {
     display: flex;
@@ -74,7 +129,7 @@
     justify-content: space-between;
     gap: 14px;
     padding: 14px 16px 16px;
-    background: var(--v2-sidebar);
+    background: var(--v2-sidebar-gradient);
     border-right: 1px solid var(--v2-border);
     overflow-y: auto;
   }
@@ -112,7 +167,7 @@
     position: absolute;
     inset: 8px 6px 4px;
     border-radius: 50%;
-    background: radial-gradient(circle at 50% 48%, rgba(124, 168, 248, 0.24) 0%, rgba(255, 245, 224, 0.35) 54%, transparent 76%);
+    background: radial-gradient(circle at 50% 48%, rgba(169, 199, 242, 0.32) 0%, rgba(248, 241, 230, 0.55) 54%, transparent 76%);
     pointer-events: none;
     transition: transform 0.25s ease, opacity 0.25s ease;
   }
@@ -140,7 +195,7 @@
     height: 100%;
     object-fit: contain;
     display: block;
-    filter: drop-shadow(0 8px 14px rgba(56, 74, 114, 0.14));
+    filter: drop-shadow(0 8px 14px rgba(31, 42, 68, 0.12));
   }
 
   .asaba-v2-mood-pill {
@@ -154,7 +209,7 @@
     font-size: 10.5px;
     font-weight: 600;
     line-height: 1.45;
-    box-shadow: 0 3px 8px rgba(75, 123, 236, 0.28);
+    box-shadow: 0 3px 8px rgba(63, 111, 216, 0.28);
   }
 
   .asaba-v2-mood-pill[data-mood="happy"] {
@@ -176,19 +231,35 @@
   }
 
   .asaba-v2-free-speech {
+    position: relative;
     width: 100%;
-    padding: 8px 12px;
-    border-radius: 14px;
-    background: rgba(255, 255, 255, 0.72);
-    border: 1px solid rgba(230, 224, 214, 0.85);
+    margin-top: 4px;
+    padding: 9px 12px;
+    border-radius: 18px;
+    background: var(--v2-surface);
+    border: 1px solid var(--v2-border);
+    box-shadow: var(--v2-shadow);
     text-align: center;
+  }
+
+  .asaba-v2-free-speech::before {
+    content: "";
+    position: absolute;
+    top: -6px;
+    left: 50%;
+    width: 10px;
+    height: 10px;
+    background: var(--v2-surface);
+    border-left: 1px solid var(--v2-border);
+    border-top: 1px solid var(--v2-border);
+    transform: translateX(-50%) rotate(45deg);
   }
 
   .asaba-v2-free-speech p {
     margin: 0;
-    font-size: 12px;
+    font-size: 13px;
     line-height: 1.55;
-    color: var(--v2-muted);
+    color: var(--v2-ink);
     overflow-wrap: anywhere;
   }
 
@@ -227,30 +298,72 @@
   }
 
   .asaba-v2-nav-item {
+    display: flex;
+    align-items: center;
     width: 100%;
     justify-content: space-between;
     padding: 9px 12px;
+    text-align: left;
     border-radius: 12px;
-    font-size: 13px;
+    font-size: 14px;
     font-weight: 500;
+    color: var(--v2-ink);
+    position: relative;
+  }
+
+  .asaba-v2-nav-label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .asaba-v2-nav-icon {
+    display: inline-flex;
+    width: 18px;
+    justify-content: center;
+    flex-shrink: 0;
   }
 
   .asaba-v2-nav-item.is-active {
-    background: var(--v2-accent-soft);
-    color: var(--v2-accent-ink);
+    background: var(--v2-surface);
+    color: var(--v2-accent);
+    font-weight: 600;
     border-color: transparent;
-    box-shadow: none;
+    box-shadow: var(--v2-shadow);
+  }
+
+  .asaba-v2-nav-item.is-active::before {
+    content: "";
+    position: absolute;
+    left: -16px;
+    top: 9px;
+    bottom: 9px;
+    width: 3px;
+    border-radius: 0 3px 3px 0;
+    background: var(--v2-warm);
+  }
+
+  .asaba-v2-nav-item:not(.is-active):hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.7);
+    color: var(--v2-ink);
   }
 
   .asaba-v2-nav-item small {
     font-size: 11px;
-    opacity: 0.72;
+    color: var(--v2-muted);
+  }
+
+  .asaba-v2-nav-item .asaba-v2-draft-dot {
+    height: 7px;
+    width: 7px;
+    border-radius: 50%;
+    background: var(--v2-warm);
   }
 
   .asaba-v2-nav-count {
     padding: 1px 7px;
     border-radius: 999px;
-    background: var(--v2-surface);
+    background: var(--v2-accent-soft);
     color: var(--v2-accent-ink);
     font-weight: 600;
   }
@@ -282,6 +395,7 @@
     padding: 4px 9px;
     border-radius: 999px;
     background: rgba(255, 255, 255, 0.8);
+    border: 1px solid var(--v2-border);
   }
 
   /* Ambient Footer (Weather + DeepSeek Balance) */
@@ -293,9 +407,9 @@
 
   .asaba-v2-ambient-box {
     padding: 10px 12px;
-    border-radius: 14px;
-    background: var(--v2-soft);
-    border: 1px solid var(--v2-border);
+    border-radius: 18px;
+    background: var(--v2-cream);
+    border: 1px solid var(--v2-cream-border);
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -304,7 +418,7 @@
   .asaba-v2-life-links {
     display: grid;
     padding-bottom: 4px;
-    border-bottom: 1px solid var(--v2-border);
+    border-bottom: 1px solid var(--v2-cream-border);
   }
 
   .asaba-v2-life-links > .ui-button {
@@ -354,7 +468,7 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    color: var(--v2-accent-ink);
+    color: var(--v2-warm-ink);
   }
 
   .asaba-v2-balance-val strong {
@@ -365,7 +479,7 @@
   .asaba-v2-balance-big {
     font-size: 15px;
     font-weight: 700;
-    color: var(--v2-accent-ink);
+    color: var(--v2-warm-ink);
     font-variant-numeric: tabular-nums;
   }
 
@@ -428,8 +542,8 @@
 
   .asaba-v2-page-head h1 {
     margin: 0;
-    font-size: 20px;
-    font-weight: 600;
+    font-size: 22px;
+    font-weight: 650;
     letter-spacing: -0.01em;
     color: var(--v2-ink);
   }
@@ -452,7 +566,7 @@
     align-items: center;
     gap: 4px;
     padding: 3px;
-    border-radius: 12px;
+    border-radius: 999px;
     background: var(--v2-soft);
     border: 1px solid var(--v2-border);
   }
@@ -460,7 +574,7 @@
   /* Editorial Cards */
   .asaba-v2-card {
     padding: 18px 20px;
-    border-radius: 18px;
+    border-radius: var(--v2-r-card);
     background: var(--v2-surface);
     border: 1px solid var(--v2-border);
     box-shadow: var(--v2-shadow);
@@ -486,6 +600,11 @@
     font-weight: 600;
   }
 
+  .asaba-v2-pill--blush {
+    background: var(--v2-blush-soft);
+    color: var(--v2-blush-ink);
+  }
+
   .asaba-v2-card-meta {
     font-size: 12px;
     color: var(--v2-muted);
@@ -494,7 +613,7 @@
   .asaba-v2-card-title {
     margin: 0 0 6px;
     font-size: 15px;
-    font-weight: 600;
+    font-weight: 650;
     color: var(--v2-ink);
   }
 
@@ -530,6 +649,20 @@
     font-weight: 600;
     color: var(--v2-muted);
     letter-spacing: 0.02em;
+  }
+
+  .asaba-v2-heartbeat {
+    display: grid;
+    gap: 8px;
+    margin-top: 12px;
+  }
+
+  .asaba-v2-heartbeat .asaba-v2-card-actions {
+    margin-top: 6px;
+  }
+
+  .asaba-v2-heartbeat-setting .ui-button {
+    flex-shrink: 0;
   }
 
   .asaba-v2-card-actions {
@@ -683,7 +816,7 @@
     text-align: left;
     vertical-align: top;
     padding: 10px 13px;
-    border-bottom: 1px solid #f0ebe2;
+    border-bottom: 1px solid var(--v2-soft);
     line-height: 1.55;
     min-width: 74px;
     word-break: break-word;
@@ -699,7 +832,7 @@
   }
 
   .asaba-v2-markdown tbody tr:hover td {
-    background: #fcfaf6;
+    background: var(--v2-bg);
   }
 
   .asaba-v2-markdown code {
@@ -742,7 +875,7 @@
     padding: 10px 14px;
     border-radius: 14px;
     background: var(--v2-danger-soft);
-    border: 1px solid rgba(181, 71, 71, 0.25);
+    border: 1px solid rgba(200, 84, 90, 0.25);
     color: var(--v2-danger);
     font-size: 13px;
   }
@@ -754,7 +887,7 @@
 
   .asaba-v2-picks-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
     gap: 12px;
   }
 
@@ -765,6 +898,8 @@
   }
 
   .asaba-v2-pick-item {
+    min-width: 0;
+    overflow: hidden;
     padding: 12px 14px;
     border-radius: 14px;
     background: var(--v2-soft);
@@ -776,21 +911,25 @@
 
   .asaba-v2-pick-top {
     display: flex;
+    flex-direction: column;
     align-items: flex-start;
-    justify-content: space-between;
-    gap: 8px;
+    gap: 6px;
     font-size: 13.5px;
+    overflow-wrap: anywhere;
   }
 
   .asaba-v2-price-tag {
     padding: 2px 7px;
-    border-radius: 999px;
+    border-radius: 8px;
     background: var(--v2-surface);
     border: 1px solid var(--v2-border);
     color: var(--v2-warm);
     font-size: 11px;
     font-weight: 600;
-    white-space: nowrap;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    max-width: 100%;
+    line-height: 1.35;
   }
 
   .asaba-v2-pick-item p {
@@ -798,6 +937,16 @@
     font-size: 12.5px;
     color: var(--v2-muted);
     line-height: 1.55;
+    overflow-wrap: anywhere;
+  }
+
+  .asaba-v2-pick-source {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0 6px;
+    margin-top: auto;
+    overflow-wrap: anywhere;
   }
 
   .asaba-v2-code-line {
@@ -968,7 +1117,7 @@
 
   .asaba-v2-composer {
     display: flex;
-    align-items: center;
+    align-items: flex-end;
     gap: 8px;
     padding: 10px 12px;
     border-radius: 18px;
@@ -977,9 +1126,27 @@
     box-shadow: var(--v2-shadow);
   }
 
+  .asaba-v2-reasoning-select {
+    flex: 0 0 96px;
+    width: 96px;
+  }
+
+  .asaba-v2-reasoning-select .ui-select-trigger {
+    min-height: 32px;
+    gap: 4px;
+    padding-inline: 8px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
   .asaba-v2-input {
     flex: 1;
     min-width: 0;
+    height: 32px;
+    max-height: 168px;
+    box-sizing: border-box;
+    overflow-y: hidden;
+    scrollbar-width: thin;
     border: 0;
     background: transparent;
     color: var(--v2-ink);
@@ -992,22 +1159,11 @@
   }
 
   /* Projects View */
-  .asaba-v2-projects-layout {
-    flex: 1;
-    min-height: 0;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 18px;
-    overflow: hidden;
-  }
-
   .asaba-v2-project-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr));
     align-content: start;
     gap: 14px;
-    overflow-y: auto;
-    padding-right: 4px;
   }
 
   .asaba-v2-project-detail-view {
@@ -1075,6 +1231,23 @@
     border-inline-start: 2px solid var(--v2-border);
   }
 
+  .asaba-v2-project-timeline .asaba-v2-timeline {
+    max-height: 420px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+  }
+
+  .asaba-v2-project-timeline-toggle {
+    align-self: flex-start;
+  }
+
+  .asaba-v2-project-timeline-filter {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    align-self: flex-start;
+  }
+
   .asaba-v2-timeline time {
     color: var(--v2-muted);
     font-size: 11px;
@@ -1099,9 +1272,9 @@
   }
 
   .asaba-v2-project-queue {
-    flex-shrink: 0;
-    max-height: 34%;
-    overflow: auto;
+    max-height: none;
+    overflow: visible;
+    padding: 12px 16px;
   }
 
   .asaba-v2-project-queue summary {
@@ -1113,6 +1286,9 @@
   .asaba-v2-project-queue ul {
     display: grid;
     gap: 6px;
+    max-height: 260px;
+    overflow-y: auto;
+    scrollbar-width: thin;
     list-style: none;
     margin: 10px 0 0;
     padding: 0;
@@ -1135,7 +1311,16 @@
     flex: 0 1 136px;
   }
 
+  .asaba-v2-detail-group .asaba-v2-task-row > div:first-child {
+    min-width: 0;
+    flex: 1;
+    overflow-wrap: anywhere;
+  }
+
   .asaba-v2-detail-group .asaba-v2-task-row .asaba-v2-card-actions {
+    margin-top: 0;
+    flex-shrink: 0;
+    flex-wrap: nowrap;
     justify-content: flex-end;
   }
 
@@ -1251,8 +1436,8 @@
   }
 
   .asaba-v2-link-icon {
-    --link-ink: #405f9f;
-    --link-paper: #e8effe;
+    --link-ink: var(--v2-accent-ink);
+    --link-paper: var(--v2-accent-soft);
     display: inline-grid;
     place-items: center;
     flex: 0 0 auto;
@@ -1342,7 +1527,7 @@
 
   .asaba-v2-sensors-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    grid-template-columns: minmax(0, 1fr);
     gap: 16px;
   }
 
@@ -1370,7 +1555,7 @@
     display: grid;
     place-items: center;
     padding: 24px;
-    background: rgba(39, 37, 34, 0.36);
+    background: rgba(31, 42, 68, 0.32);
     backdrop-filter: blur(3px);
   }
 
@@ -1409,10 +1594,80 @@
     justify-content: space-between;
     gap: 12px;
     padding: 8px 16px;
-    background: #f2efe9;
-    border-bottom: 1px solid #e6e0d6;
-    color: #272522;
+    background: #eef3fc;
+    border-bottom: 1px solid #dee6f2;
+    color: #1f2a44;
     font-size: 13px;
+  }
+
+  /* 晨雾羽光 · 设置页一列分组（A 方案） */
+  .asaba-v2-section.asaba-v2-settings-section {
+    max-width: 860px;
+  }
+
+  .asaba-v2-settings-section h2.asaba-v2-card-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .asaba-v2-settings-section h2.asaba-v2-card-title::before {
+    content: "";
+    flex: 0 0 8px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50% 50% 50% 0;
+    background: linear-gradient(135deg, var(--v2-frost), var(--v2-accent));
+    transform: rotate(-45deg);
+  }
+
+  .asaba-v2-settings-section .asaba-v2-card {
+    padding: 20px;
+  }
+
+  .asaba-v2-settings-section .asaba-v2-field {
+    display: grid;
+    grid-template-columns: 132px minmax(0, 1fr);
+    align-items: center;
+    column-gap: 16px;
+    row-gap: 4px;
+    font-size: 13.5px;
+    color: var(--v2-ink);
+  }
+
+  .asaba-v2-settings-section .asaba-v2-field:has(textarea) {
+    align-items: start;
+  }
+
+  .asaba-v2-settings-section .asaba-v2-field > small {
+    grid-column: 2;
+    font-size: 12px;
+    color: var(--v2-muted);
+  }
+
+  .asaba-v2-settings-section .asaba-v2-field input,
+  .asaba-v2-settings-section .asaba-v2-field textarea,
+  .asaba-v2-settings-section .asaba-v2-quick-add input,
+  .asaba-v2-settings-section .asaba-v2-add-link-row input {
+    border-radius: var(--v2-r-ctl);
+    background: var(--v2-soft);
+    font-size: 13.5px;
+  }
+
+  .asaba-v2-settings-section .asaba-v2-ambient-row {
+    font-size: 13.5px;
+  }
+
+  .asaba-v2-settings-section .asaba-v2-sensor-rows {
+    padding: 0;
+    background: none;
+    border: 0;
+    border-radius: 0;
+  }
+
+  .asaba-v2-settings-section .asaba-v2-sensor-rows > * + * {
+    padding-top: 8px;
+    border-top: 1px solid var(--v2-border);
   }
 
   @media (max-width: 960px) {
@@ -1423,8 +1678,11 @@
     .asaba-v2-add-link-row {
       grid-template-columns: 1fr;
     }
-    .asaba-v2-projects-layout {
+    .asaba-v2-settings-section .asaba-v2-field {
       grid-template-columns: 1fr;
+    }
+    .asaba-v2-settings-section .asaba-v2-field > small {
+      grid-column: 1;
     }
   }
 }

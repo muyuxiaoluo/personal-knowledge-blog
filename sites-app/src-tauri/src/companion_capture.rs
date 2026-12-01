@@ -55,7 +55,19 @@ impl Frame {
     }
 }
 
-pub(super) fn capture(window: usize) -> Result<Frame> {
+pub(super) fn capture(window: usize) -> std::result::Result<Frame, String> {
+    // The caller is already on a blocking worker. Keep the WinRT apartment on
+    // a fresh OS thread so that worker's COM state is never inherited or changed.
+    std::thread::Builder::new()
+        .name("asaba-window-capture".into())
+        .spawn(move || capture_in_apartment(window))
+        .map_err(|error| error.to_string())?
+        .join()
+        .map_err(|_| "窗口截图线程未完成。".to_owned())?
+        .map_err(|error| error.to_string())
+}
+
+fn capture_in_apartment(window: usize) -> Result<Frame> {
     fn unavailable() -> windows::core::Error {
         windows::core::Error::new(
             windows::core::HRESULT(0x80004005_u32 as i32),
@@ -68,6 +80,7 @@ pub(super) fn capture(window: usize) -> Result<Frame> {
             unsafe { RoUninitialize() };
         }
     }
+    // windows-rs treats both S_OK and S_FALSE as success. Each requires uninitializing.
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
     let _apartment = Apartment;
     if !GraphicsCaptureSession::IsSupported()? {

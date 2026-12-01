@@ -1,6 +1,6 @@
 import { Button } from "./DesktopControls";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { isRegistered, register } from "@tauri-apps/plugin-global-shortcut";
 import { isPermissionGranted, requestPermission } from "@tauri-apps/plugin-notification";
 import Database from "@tauri-apps/plugin-sql";
@@ -56,7 +56,6 @@ import {
   addDefaultEntertainmentLinks,
   normalizeDisplayName,
   readLegacyQuickLinks,
-  workspaceTitle,
   type QuickLink,
 } from "../app/workspace-preferences";
 import type { Article } from "../app/types";
@@ -237,7 +236,9 @@ export function DesktopApp() {
   const cloudTasksRef = useRef(0);
   const [legacyMode, setLegacyMode] = useState(false);
   const [screenDraft, setScreenDraft] = useState<ScreenDraft | null>(null);
+  const [companionConversation, setCompanionConversation] = useState<{ sessionId: string } | null>(null);
   const clearScreenDraft = useCallback(() => setScreenDraft(null), []);
+  const handleCompanionConversation = useCallback(() => setCompanionConversation(null), []);
   useEffect(() => {
     if (!isTauri()) return;
     let active = true;
@@ -245,6 +246,17 @@ export function DesktopApp() {
       if (!active) return;
       setLegacyMode(false);
       setScreenDraft(payload);
+    });
+    void subscription.catch(() => undefined);
+    return () => { active = false; void subscription.then((stop) => stop()).catch(() => undefined); };
+  }, []);
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    const subscription = listen<{ sessionId: string }>("asaba-v2-open-session", ({ payload }) => {
+      if (!active || !payload?.sessionId) return;
+      setCompanionConversation(payload);
+      setLegacyMode(false);
     });
     void subscription.catch(() => undefined);
     return () => { active = false; void subscription.then((stop) => stop()).catch(() => undefined); };
@@ -490,12 +502,6 @@ export function DesktopApp() {
       unlisten?.();
     };
   }, [runtime]);
-
-  useEffect(() => {
-    const title = workspaceTitle(displayName);
-    document.title = title;
-    if (isTauri()) void getCurrentWindow().setTitle(title).catch(() => undefined);
-  }, [displayName]);
 
   // Keep the switch on until started transfers settle, including private
   // sync, attachment fetches and credential refresh.
@@ -877,7 +883,7 @@ export function DesktopApp() {
   if (!runtime) {
     return (
       <main className="desktop-startup">
-        <span>个人工作台</span>
+        <span>浅羽（Asaba）</span>
         <h1>正在打开你的书桌</h1>
         <p>内容只会先保存在这台设备上。</p>
       </main>
@@ -893,7 +899,7 @@ export function DesktopApp() {
         {legacyMode ? (
           <>
             <div className="asaba-v2-legacy-bar">
-              <span>当前处于传统完整工作台（仅用于临时访问财务/手环等旧模块）</span>
+              <span>浅羽传统工作台</span>
               <Button size="small" variant="primary" onClick={() => setLegacyMode(false)}>
                 返回浅羽极简中枢
               </Button>
@@ -937,6 +943,7 @@ export function DesktopApp() {
           if (preferences.enabled) await requestNotificationPermissionIfAvailable();
           const saved = await runtime.preferencesRepository.saveHealthReminder(preferences);
           setHealthReminder(saved);
+          if (isTauri()) await emit("health-reminder-preferences-changed");
         }}
         onTestHealthReminder={async () => {
           await requestNotificationPermissionIfAvailable();
@@ -974,6 +981,8 @@ export function DesktopApp() {
             backingUp={backingUp}
             screenDraft={screenDraft}
             onScreenDraftHandled={clearScreenDraft}
+            companionConversation={companionConversation}
+            onCompanionConversationHandled={handleCompanionConversation}
             dataSafetySettings={
               <AsabaDataSafetySettings enabled={cloudSyncEnabled} connected={!!session}
                 busy={syncing || cloudTasks > 0} pendingCount={pendingCount} onToggle={toggleCloudSync}

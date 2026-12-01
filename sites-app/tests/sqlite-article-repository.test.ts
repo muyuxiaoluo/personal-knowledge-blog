@@ -95,7 +95,7 @@ test("note filters and facets reach older notes before pagination and return sum
   const database = new DatabaseSync(":memory:");
   const repository = new SqliteArticleRepository(new NodeSqliteAdapter(database), { seedArticles: [], deviceId: "notes" });
   const [latest, older, source, deleted] = await Promise.all([
-    repository.save({ ...seedArticle, id: "notes/new", title: "新记录", tags: ["通用"] }),
+    repository.save({ ...seedArticle, id: "notes/new", title: "新记录", category: "reflection", tags: ["通用"] }),
     repository.save({ ...seedArticle, id: "notes/old", project: "论文", category: "uncategorized", tags: ["论文", "通用"], body: "早期的实验方案" }),
     repository.save({ ...seedArticle, id: "sources/saved", collection: "sources", category: "uncategorized", tags: ["通用"], projectId: "paper", project: "论文" }),
     repository.save({ ...seedArticle, id: "notes/deleted", tags: ["隐藏"], project: "隐藏项目" }),
@@ -114,6 +114,70 @@ test("note filters and facets reach older notes before pagination and return sum
   assert.deepEqual((await repository.listSummaries(5, 0, "", { view: "unclassified" })).map(({ id }) => id), [older.id]);
   assert.deepEqual((await repository.listSummaryFacets()).tags, ["通用", "论文"]);
   database.close();
+});
+
+test("Asaba taxonomy filters all five views without rewriting historic categories and ranks every tag", async (context) => {
+  const database = new DatabaseSync(":memory:");
+  context.after(() => database.close());
+  const scenarios = [
+    { id: "learning", category: "科研", tags: ["ROS2", "ros2", " 笔记 "] },
+    { id: "practice", category: "practice", tags: ["ros2"], collection: "sources" },
+    { id: "experience", category: "systems", tags: ["笔记"] },
+    { id: "life", category: "life", tags: ["ROS2", "随记"] },
+    { id: "external", category: "uncategorized", type: "外部资料", branch: "待分类" },
+    { id: "collection", category: "uncategorized", collection: "sources" },
+    { id: "canon-source", category: "sources", branch: "待分类" },
+    { id: "pending", category: "learning", branch: "待分类" },
+    { id: "unknown", category: "其他", tags: Array.from({ length: 12 }, (_, index) => `额外${index}`) },
+  ];
+  const repository = new SqliteArticleRepository(new NodeSqliteAdapter(database), {
+    seedArticles: scenarios.map((item) => ({ ...seedArticle, ...item, tags: item.tags ?? [] })),
+  });
+  const expected = {
+    knowledge: ["learning"],
+    practice: ["experience", "practice"],
+    reflection: ["life"],
+    sources: ["canon-source", "collection", "external"],
+    unclassified: ["pending", "unknown"],
+  } as const;
+  for (const view of Object.keys(expected) as Array<keyof typeof expected>) {
+    assert.deepEqual((await repository.listSummaries(20, 0, "", { view })).map(({ id }) => id), expected[view]);
+  }
+  const { tags, categoryCounts } = await repository.listSummaryFacets();
+  assert.deepEqual(categoryCounts, { knowledge: 1, practice: 2, reflection: 1, sources: 3, unclassified: 2 });
+  assert.deepEqual(tags.slice(0, 2), ["ROS2", "笔记"]);
+  assert.equal(tags.length, 15);
+  assert.deepEqual((await repository.listSummaries(20, 0, "", { tag: "ROS2" })).map(({ id }) => id), ["learning", "life", "practice"]);
+  assert.equal((await repository.get("learning"))?.category, "科研");
+});
+
+test("category previews return only the newest six summaries for each of the five buckets", async (context) => {
+  const database = new DatabaseSync(":memory:");
+  context.after(() => database.close());
+  const categories = {
+    knowledge: { category: "科研" },
+    practice: { category: "systems" },
+    reflection: { category: "life" },
+    sources: { category: "uncategorized", collection: "sources" },
+    unclassified: { category: "learning", branch: "待分类" },
+  } as const;
+  const views = Object.keys(categories) as Array<keyof typeof categories>;
+  const repository = new SqliteArticleRepository(new NodeSqliteAdapter(database), {
+    seedArticles: views.flatMap((view) => Array.from({ length: 8 }, (_, i) => ({
+      ...seedArticle, ...categories[view], id: `${view}/${i}`, slug: `${view}-${i}`,
+      updated: `2026-11-0${i === 5 ? 7 : i + 1}`,
+    }))),
+  });
+  await repository.ready();
+  for (const view of views) await repository.remove(`${view}/7`);
+  const result = await repository.listCategoryPreviewSummaries(6);
+  assert.deepEqual(Object.keys(result).sort(), [...views].sort());
+  for (const view of views) {
+    assert.deepEqual(result[view]?.map(({ id }) => id), [5, 6, 4, 3, 2, 1].map((i) => `${view}/${i}`));
+    assert.ok(result[view]?.every(({ body, summary }) => body === "" && summary === seedArticle.summary));
+    assert.equal((await repository.listCategoryPreviewSummaries(2))[view]?.length, 2);
+    assert.equal((await repository.listSummaryFacets()).categoryCounts[view], 7);
+  }
 });
 
 test("saving a note keeps image references atomic on a write failure or stale draft", async () => {

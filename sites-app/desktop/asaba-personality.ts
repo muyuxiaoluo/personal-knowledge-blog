@@ -3,26 +3,26 @@ export type AsabaMoment = { mood: string; text: string; accent: "warm" | "bright
 
 const moments: Record<AsabaMomentKind, AsabaMoment[]> = {
   cuddle: [
-    { mood: "cuddle", text: "你忙你的，小兔子先借我抱一下。", accent: "warm", symbol: "♡" },
-    { mood: "cuddle", text: "今天的陪伴搭子，还有这只小兔子。", accent: "warm", symbol: "♡" },
-    { mood: "cuddle", text: "小兔子说，它也想摸摸你的头。", accent: "warm", symbol: "✧" },
+    { mood: "cuddle", text: "你忙你的，我在旁边安静盯着进度。", accent: "warm", symbol: "♡" },
+    { mood: "cuddle", text: "今天效率挺好，继续保持别飘。", accent: "warm", symbol: "♡" },
+    { mood: "cuddle", text: "先把眼前这一步走稳，后面慢慢来。", accent: "warm", symbol: "✧" },
   ],
   cheer: [
-    { mood: "cheer", text: "气势这块，我和小兔子包了。", accent: "bright", symbol: "✦" },
-    { mood: "cheer", text: "灵感有时候就差一个小小的加油。", accent: "bright", symbol: "✧" },
+    { mood: "cheer", text: "难得手顺，别急着切去刷手机。", accent: "bright", symbol: "✦" },
+    { mood: "cheer", text: "这一步挺稳，收尾记得留个断点。", accent: "bright", symbol: "✧" },
   ],
   sleepy: [
-    { mood: "sleepy", text: "我才没有打瞌睡……只是眨得慢一点。", accent: "soft", symbol: "☾" },
-    { mood: "sleepy", text: "月亮上班了，我和小兔子也还在。", accent: "soft", symbol: "☾" },
+    { mood: "sleepy", text: "还不歇会？眼睛都快贴屏幕上了。", accent: "soft", symbol: "☾" },
+    { mood: "sleepy", text: "熬夜写的灵感，明天记得看还认不认。", accent: "soft", symbol: "☾" },
   ],
   pat: [
-    { mood: "cheer", text: "好啦，呆毛要翘起来啦。", accent: "warm", symbol: "♡" },
-    { mood: "cheer", text: "小兔子也排队了，它也想被摸摸。", accent: "warm", symbol: "♡" },
+    { mood: "cheer", text: "戳我可以，手头那件事可不会自己写完。", accent: "warm", symbol: "♡" },
+    { mood: "cheer", text: "好啦，摸完记得继续推进。", accent: "warm", symbol: "♡" },
   ],
-  thinking: [{ mood: "thinking", text: "歪头加载中……让我想想。", accent: "soft", symbol: "⋯" }],
-  spin: [{ mood: "spin", text: "跟着小节拍，跳一小段。", accent: "soft", symbol: "♪" }],
-  curious: [{ mood: "thinking", text: "这页慢慢看，我先歪头陪一会儿。", accent: "soft", symbol: "?" }],
-  work: [{ mood: "cuddle", text: "灵感先接住，计划可以晚点再说。", accent: "warm", symbol: "✧" }],
+  thinking: [{ mood: "thinking", text: "等我捋一捋，先挑最要紧的。", accent: "soft", symbol: "⋯" }],
+  spin: [{ mood: "spin", text: "转一圈就收工，免得把你也看晕。", accent: "soft", symbol: "♪" }],
+  curious: [{ mood: "thinking", text: "逛了半天，挑出真正有用的那条没？", accent: "soft", symbol: "?" }],
+  work: [{ mood: "cuddle", text: "看着挺专注，我先闭嘴不打扰。", accent: "warm", symbol: "✧" }],
   result: [{ mood: "cheer", text: "有份委托结果回来了，等你有空看看。", accent: "bright", symbol: "✦" }],
 };
 

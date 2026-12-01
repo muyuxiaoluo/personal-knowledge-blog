@@ -15,7 +15,11 @@ export function PrivateSyncPanel({ repository, server, username, mobile = false,
   const [conflicts, setConflicts] = useState<Awaited<ReturnType<PrivateRepository["conflicts"]>>>([]);
   const [locals, setLocals] = useState<Record<string, string>>({});
   const refresh = async () => { setStatus(await repository.status()); setPhotosEnabled(await repository.meta("photo_enabled") === "1"); const rows = await repository.conflicts(); setConflicts(rows); setLocals(Object.fromEntries(await Promise.all(rows.map(async r => [r.local_id, await repository.localDocument(r.local_id)])))); };
-  useEffect(() => { void refresh(); const timer = setInterval(() => { void refresh(); }, 3000); return () => clearInterval(timer); }, [repository]);
+  useEffect(() => {
+    void refresh();
+    const timer = setInterval(() => { if (!document.hidden) void refresh(); }, 3000);
+    return () => clearInterval(timer);
+  }, [repository]);
   const act = async (fn: () => Promise<void>) => { setBusy(true); setMessage(""); try { await fn(); await refresh(); } catch { setMessage("操作未完成，请检查登录状态、原恢复码和网络后重试。"); } finally { setBusy(false); } };
   const enable = async () => {
     if (!username || !consent) return;

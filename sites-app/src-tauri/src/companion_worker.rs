@@ -1,5 +1,6 @@
 use super::{
     asaba::{data_dir, pet_window, read_json, write_json},
+    asaba_tools::folder_explore::{normalized_folder_key, MAX_FOLDERS},
     companion_codex::clip,
 };
 use serde::{Deserialize, Serialize};
@@ -126,7 +127,22 @@ impl Job {
 #[serde(default)]
 struct Store {
     jobs: Vec<Job>,
-    repositories: HashMap<String, String>,
+    #[serde(deserialize_with = "deserialize_repositories")]
+    repositories: HashMap<String, Vec<String>>,
+}
+
+fn deserialize_repositories<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<HashMap<String, Vec<String>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany { One(String), Many(Vec<String>) }
+    let entries = HashMap::<String, OneOrMany>::deserialize(deserializer)?;
+    Ok(entries.into_iter().filter_map(|(id, value)| {
+        let entries = match value { OneOrMany::One(path) => vec![path], OneOrMany::Many(paths) => paths };
+        let mut seen = HashSet::new();
+        let paths: Vec<_> = entries.into_iter().filter(|path| !path.trim().is_empty() && seen.insert(normalized_folder_key(path)))
+            .take(MAX_FOLDERS).collect();
+        (!paths.is_empty()).then_some((id, paths))
+    }).collect())
 }
 #[derive(Default)]
 struct Inner {
@@ -232,15 +248,22 @@ pub(super) async fn agent_repository(
     app: &tauri::AppHandle,
     project_id: Option<&str>,
     repository: Option<&str>,
+    explicitly_requested: bool,
 ) -> Result<(String, String), String> {
-    let requested = if let Some(repository) = repository {
-        repository.to_owned()
-    } else {
-        with_state(app, |inner, _| {
-            project_id
-                .and_then(|id| inner.store.as_ref().unwrap().repositories.get(id).cloned())
-                .ok_or_else(|| "请在本轮说明仓库目录，或使用已绑定仓库的项目。".into())
-        })?
+    let bound = if let Some(id) = project_id {
+        with_state(app, |inner, _| Ok(inner.store.as_ref().unwrap().repositories.get(id).cloned()))?.unwrap_or_default()
+    } else { Vec::new() };
+    let requested = match (repository, bound.as_slice()) {
+        (Some(path), []) if explicitly_requested => path.to_owned(),
+        (Some(_), []) => return Err("请使用用户本轮明确指定的仓库目录，或已有项目的绑定目录。".into()),
+        (Some(path), folders) => {
+            let key = normalized_folder_key(&resolve_bound_folder(path).await?);
+            folders.iter().find(|folder| normalized_folder_key(folder) == key).cloned()
+                .ok_or("请指定该项目已绑定的仓库目录。")?
+        }
+        (None, [path]) => path.clone(),
+        (None, []) => return Err("请在本轮说明仓库目录，或使用已绑定仓库的项目。".into()),
+        (None, _) => return Err("项目绑定了多个目录，请用 repository 指明目标仓库。".into()),
     };
     repository_head(&requested).await
 }
@@ -320,7 +343,7 @@ pub(crate) fn asaba_attention_jobs(
 
 pub(crate) fn bound_repositories(
     app: &tauri::AppHandle,
-) -> Result<HashMap<String, String>, String> {
+) -> Result<HashMap<String, Vec<String>>, String> {
     with_state(app, |inner, _| {
         Ok(inner.store.as_ref().unwrap().repositories.clone())
     })
@@ -332,6 +355,13 @@ pub(crate) fn asaba_repository(
     window: tauri::WebviewWindow,
     project_id: String,
 ) -> Result<Option<String>, String> {
+    Ok(asaba_repositories(app, window, project_id)?.into_iter().next())
+}
+
+#[tauri::command]
+pub(crate) fn asaba_repositories(
+    app: tauri::AppHandle, window: tauri::WebviewWindow, project_id: String,
+) -> Result<Vec<String>, String> {
     access(&window)?;
     with_state(&app, |inner, _| {
         Ok(inner
@@ -340,7 +370,7 @@ pub(crate) fn asaba_repository(
             .unwrap()
             .repositories
             .get(&project_id)
-            .cloned())
+            .cloned().unwrap_or_default())
     })
 }
 
@@ -478,28 +508,35 @@ pub(crate) async fn asaba_bind_repository(
     project_id: String,
     repository: String,
 ) -> Result<Option<String>, String> {
+    let paths = if repository.trim().is_empty() { vec![] } else { vec![repository] };
+    Ok(asaba_bind_repositories(app, window, project_id, paths).await?.into_iter().next())
+}
+
+#[tauri::command]
+pub(crate) async fn asaba_bind_repositories(
+    app: tauri::AppHandle, window: tauri::WebviewWindow, project_id: String, repositories: Vec<String>,
+) -> Result<Vec<String>, String> {
     access(&window)?;
     if project_id.is_empty() || project_id.len() > 300 {
         return Err("请先选一个项目。".into());
     }
-    let root = if repository.trim().is_empty() {
-        None
-    } else {
-        Some(resolve_bound_folder(&repository).await?)
-    };
+    if repositories.len() > MAX_FOLDERS { return Err("每个项目最多可绑定 5 个文件夹。".into()); }
+    let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+    for repository in repositories {
+        let root = resolve_bound_folder(&repository).await?;
+        if seen.insert(normalized_folder_key(&root)) { roots.push(root); }
+    }
     with_state(&app, |inner, path| {
         let mut next = inner.store.as_ref().unwrap().clone();
-        match &root {
-            Some(root) => {
-                next.repositories.insert(project_id, root.clone());
-            }
-            None => {
-                next.repositories.remove(&project_id);
-            }
+        if roots.is_empty() {
+            next.repositories.remove(&project_id);
+        } else {
+            next.repositories.insert(project_id, roots.clone());
         }
         write_json(path, &next)?;
         inner.store = Some(next);
-        Ok(root)
+        Ok(roots)
     })
 }
 
@@ -954,6 +991,18 @@ pub(crate) fn asaba_job_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repositories_read_old_strings_and_new_arrays_with_order_preserved() {
+        let store: Store = serde_json::from_value(json!({"repositories":{
+            "old":"D:/old","multi":["D:/a","D:/b","D:/a","D:/c","D:/d","D:/e","D:/f"]
+        }})).unwrap();
+        assert_eq!(store.repositories["old"], ["D:/old"]);
+        assert_eq!(store.repositories["multi"], ["D:/a","D:/b","D:/c","D:/d","D:/e"]);
+        let saved = serde_json::to_value(store).unwrap();
+        assert_eq!(saved["repositories"]["old"], json!(["D:/old"]));
+        assert!(serde_json::from_value::<Store>(saved).is_ok());
+    }
 
     #[test]
     fn folder_binding_preserves_the_selection_and_codex_requires_a_git_head() {

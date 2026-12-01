@@ -4,7 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
 import type { AsabaActivity, AsabaJob, AsabaNote, AsabaObservation, AsabaRecap, CompanionAction, CompanionAskScope, CompanionContext, CompanionStatus } from "../app/companion-types";
 export type AsabaStage = {
-  expanded: boolean; speech?: boolean; walking: boolean; direction: number; mood: string;
+  expanded: boolean; speech?: boolean; speechInteractive?: boolean; sleeping: boolean; walking: boolean; direction: number; mood: string;
   layout: { petX: number; petY: number; bubbleX: number; bubbleY: number; tailY: number; bubbleLeft: boolean };
 };
 async function askWorkbench<T>(event: string, command: { id: string } & Record<string, unknown>, timeoutMs: number, timeoutMessage: string): Promise<T> {
@@ -43,7 +43,7 @@ export const companionApi = {
   window: (expanded: boolean, visible = true) => invoke<void>("companion_window", { expanded, visible }),
   dictation: (operation: "listen" | "stop", requestId?: string) => invoke<string>("asaba_dictation", { operation, requestId }),
   synthesize: (text: string) => invoke<ArrayBuffer>("asaba_synthesize", { text }),
-  stage: (options: { width?: number; height?: number; busy?: boolean; reducedMotion?: boolean; speech?: boolean } = {}) => invoke<AsabaStage>("asaba_stage", options),
+  stage: (options: { width?: number; height?: number; busy?: boolean; reducedMotion?: boolean; speech?: boolean; speechInteractive?: boolean } = {}) => invoke<AsabaStage>("asaba_stage", options),
   observation: (operation = "status", executable?: string) => invoke<AsabaObservation>("asaba_observation", { operation, executable }),
   recap: (force = false) => invoke<AsabaRecap>("asaba_recap", { force }),
   cancelRecap: () => invoke<void>("asaba_cancel_recap"),
@@ -67,7 +67,9 @@ export const companionApi = {
   jobs: (projectId?: string) => invoke<AsabaJob[]>("asaba_jobs", { projectId }),
   attentionJobs: () => invoke<AttentionJob[]>("asaba_attention_jobs"),
   repository: (projectId: string) => invoke<string | null>("asaba_repository", { projectId }),
+  repositories: (projectId: string) => invoke<string[]>("asaba_repositories", { projectId }),
   bindRepository: (projectId: string, repository: string) => invoke<string | null>("asaba_bind_repository", { projectId, repository }),
+  bindRepositories: (projectId: string, repositories: string[]) => invoke<string[]>("asaba_bind_repositories", { projectId, repositories }),
   jobAction: (id: string, operation: "cancel" | "reviewed" | "openSession") => invoke<void>("asaba_job_action", { id, operation }),
   markArchived: (id: string, projectId: string) => invoke<void>("asaba_mark_archived", { id, projectId }),
   async plan(request: string, projectId: string | null, authorizedNoteIds: string[] = [], milestoneId?: string | null) {

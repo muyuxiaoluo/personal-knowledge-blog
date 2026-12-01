@@ -57,15 +57,21 @@ void main() {
   gl_FragColor = mix(a,b,uMix);
 }`;
 
-/** One rAF clock, one GPU mesh draw. Only current/next small pages are decoded. */
+const BLINK_INTERVAL = 5300;
+const REST_FRAME: MotionFrame = { clip: null, frame: 0, next: 0, mix: 0, waiting: false, finished: false };
+
+/** Draw on demand. Keep the portrait, blink, and current/next action pages on the GPU. */
 export class AsabaMotionRenderer {
   private gl: WebGLRenderingContext;
-  private program: WebGLProgram;
-  private buffer: WebGLBuffer;
+  private program!: WebGLProgram;
+  private buffer!: WebGLBuffer;
   private uniforms = new Map<string, WebGLUniformLocation>();
   private textures = new Map<string, Page>();
   private raf = 0;
+  private blinkTimer: ReturnType<typeof setTimeout> | undefined;
   private disposed = false;
+  private contextLost = false;
+  private paused = false;
   private enabled = true;
   private probe = false;
   private probeIndex = 0;
@@ -73,7 +79,7 @@ export class AsabaMotionRenderer {
   private lastStats = 0;
   private previous = 0;
   private time = 0;
-  private blinkAt = 0;
+  private blinkAt = performance.now() + BLINK_INTERVAL;
   private gaze = { x: 0, y: 0 };
   private cssWidth = 116;
   private cssHeight = 139;
@@ -87,6 +93,20 @@ export class AsabaMotionRenderer {
     if (!gl) throw new Error("人物绘制未能启用");
     this.gl = gl;
     this.clock = new AsabaMotionClock(catalogue.clips);
+    this.initializeGraphics();
+    this.observer = new ResizeObserver(entries => {
+      const box = entries[0]?.contentRect;
+      if (box) { this.cssWidth = box.width; this.cssHeight = box.height; this.wake(); }
+    });
+    this.observer.observe(canvas);
+    document.addEventListener("visibilitychange", this.visibility);
+    canvas.addEventListener("webglcontextlost", this.lost);
+    canvas.addEventListener("webglcontextrestored", this.restored);
+    this.prepare(); this.wake();
+  }
+
+  private initializeGraphics() {
+    const gl = this.gl;
     const compile = (type: number, source: string) => {
       const shader = gl.createShader(type)!; gl.shaderSource(shader, source); gl.compileShader(shader);
       if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader) || "绘制程序未能编译");
@@ -104,14 +124,6 @@ export class AsabaMotionRenderer {
     }
     this.buffer = gl.createBuffer()!; gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(vertices), gl.STATIC_DRAW);
-    this.observer = new ResizeObserver(entries => {
-      const box = entries[0]?.contentRect;
-      if (box) { this.cssWidth = box.width; this.cssHeight = box.height; this.paint(); }
-    });
-    this.observer.observe(canvas);
-    document.addEventListener("visibilitychange", this.visibility);
-    canvas.addEventListener("webglcontextlost", this.lost);
-    this.prepare(); this.wake();
   }
   setState(state: string) {
     this.state = state;
@@ -122,32 +134,87 @@ export class AsabaMotionRenderer {
   }
   setEnabled(enabled: boolean) {
     if (this.enabled === enabled) return;
-    this.enabled = enabled; this.clock.reset(); this.previous = 0;
-    if (enabled) this.setState(this.state);
-    this.prepare(); this.paint(); this.wake();
+    this.enabled = enabled;
+    this.stopScheduling();
+    this.clock.reset(); this.previous = 0;
+    this.gaze = { x: 0, y: 0 };
+    if (enabled) this.resumeAction();
+    this.prepare(); this.wake();
+  }
+  setPaused(paused: boolean) {
+    if (this.paused === paused) return;
+    this.paused = paused;
+    this.visibility();
+  }
+  private resumeAction() {
+    if (this.probe) {
+      const clips = Object.keys(this.catalogue.clips);
+      this.clock.request(clips[this.probeIndex % clips.length]);
+    } else {
+      this.setState(this.state);
+    }
   }
   setProbe(probe: boolean) {
+    if (this.probe === probe) return;
     this.probe = probe; this.meter = new MotionMeter(); this.lastStats = 0; this.clock.reset(); this.probeIndex = 0;
-    if (probe) this.clock.request(Object.keys(this.catalogue.clips)[0]);
-    else this.setState(this.state);
+    this.resumeAction();
     this.prepare(); this.wake();
   }
   private visibility = () => {
     this.clock.pause(); this.previous = 0; this.meter.pause();
-    if (document.hidden) { cancelAnimationFrame(this.raf); this.raf = 0; }
-    else this.wake();
+    this.stopScheduling();
+    this.prepare(); this.wake();
   };
   private lost = (event: Event) => {
-    event.preventDefault(); this.error = "绘制上下文中断"; this.options.ready(false); this.dispose();
+    event.preventDefault();
+    this.contextLost = true;
+    this.stopScheduling();
+    this.clock.pause(); this.previous = 0; this.meter.pause();
+    this.clearTextures();
+    this.uniforms.clear();
+    this.error = "绘制上下文中断";
+    this.options.ready(false);
   };
-  private wake() {
-    if (!this.raf && !this.disposed && !document.hidden) this.raf = requestAnimationFrame(this.tick);
+  private restored = () => {
+    try {
+      this.initializeGraphics();
+    } catch (error) {
+      this.error = String(error);
+      return;
+    }
+    this.contextLost = false;
+    this.error = "";
+    this.clock.reset();
+    this.frame = REST_FRAME;
+    this.blinkAt = performance.now() + BLINK_INTERVAL;
+    if (this.enabled) this.resumeAction();
+    this.prepare(); this.wake();
+  };
+  private get suspended() {
+    return this.disposed || this.contextLost || this.paused || document.hidden;
+  }
+  private stopScheduling() {
+    cancelAnimationFrame(this.raf);
+    this.raf = 0;
+    clearTimeout(this.blinkTimer);
+    this.blinkTimer = undefined;
+  }
+  wake() {
+    if (this.raf || this.suspended) return;
+    clearTimeout(this.blinkTimer);
+    this.blinkTimer = undefined;
+    this.raf = requestAnimationFrame(this.tick);
   }
   private page(clip: string, frame: number) {
     return this.catalogue.clips[clip].pages[Math.floor(frame / this.catalogue.pageFrames)];
   }
   private prepare() {
+    if (this.suspended) return;
     const wanted = new Set([this.catalogue.neutral]);
+    for (const name of this.catalogue.clips.blink?.pages ?? []) {
+      const entry = this.textures.get(name);
+      if (entry && !entry.failed) wanted.add(name);
+    }
     if (this.enabled && this.clock.current) {
       const clip = this.catalogue.clips[this.clock.current];
       const frame = motionFrameAt(clip, this.clock.elapsed).frame;
@@ -168,12 +235,16 @@ export class AsabaMotionRenderer {
       if (!response.ok) throw new Error(`人物画面加载失败 ${response.status}`);
       const blob = await response.blob(), start = performance.now();
       const bitmap = await createImageBitmap(blob, { premultiplyAlpha: "premultiply", colorSpaceConversion: "none" });
-      if (this.disposed || this.textures.get(name) !== entry) { bitmap.close(); return; }
-      const gl = this.gl; entry.texture = gl.createTexture()!; gl.bindTexture(gl.TEXTURE_2D, entry.texture);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
-      bitmap.close(); this.meter.decoded(performance.now() - start); this.wake();
+      try {
+        if (this.textures.get(name) !== entry || this.gl.isContextLost()) return;
+        const gl = this.gl; entry.texture = gl.createTexture()!; gl.bindTexture(gl.TEXTURE_2D, entry.texture);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+      } finally {
+        bitmap.close();
+      }
+      this.meter.decoded(performance.now() - start); this.wake();
     }).catch(error => {
       if (entry.abort.signal.aborted || this.disposed) return;
       entry.failed = true; this.error = error instanceof Error ? error.message : String(error); this.clock.reset(); this.wake();
@@ -184,23 +255,29 @@ export class AsabaMotionRenderer {
     if (!location) { location = this.gl.getUniformLocation(this.program, name)!; this.uniforms.set(name, location); }
     return location;
   }
-  private frame: MotionFrame = { clip: null, frame: 0, next: 0, mix: 0, waiting: false, finished: false };
+  private frame = REST_FRAME;
   private tick = (now: number) => {
     this.raf = 0;
-    if (this.disposed || document.hidden) return;
+    if (this.suspended) return;
     const elapsed = this.previous ? Math.min(50, now - this.previous) : 0; this.previous = now;
+    let settling = false;
     if (this.enabled) {
       this.time += elapsed / 1000;
       const pointer = this.options.pointer(), amount = 1 - Math.exp(-elapsed / 95);
       this.gaze.x += (pointer.x - this.gaze.x) * amount; this.gaze.y += (pointer.y - this.gaze.y) * amount;
-      if (!this.clock.current && !this.clock.pending && !this.probe && now >= this.blinkAt) { this.clock.request("blink"); this.blinkAt = now + 5300; }
+      settling = Math.hypot(pointer.x - this.gaze.x, pointer.y - this.gaze.y) >= .005;
+      if (!settling) this.gaze = { ...pointer };
+      if (!this.clock.current && !this.clock.pending && !this.probe && now >= this.blinkAt && this.catalogue.clips.blink) {
+        this.clock.request("blink");
+        this.blinkAt = now + BLINK_INTERVAL;
+      }
       this.prepare();
       this.frame = this.clock.step(now, (clip, frame) => Boolean(this.textures.get(this.page(clip, frame))?.texture));
       if (this.frame.finished) {
-        this.blinkAt = now + 5300;
+        this.blinkAt = now + BLINK_INTERVAL;
         if (this.probe) { const clips = Object.keys(this.catalogue.clips); this.clock.request(clips[++this.probeIndex % clips.length]); }
       }
-    } else this.frame = { clip: null, frame: 0, next: 0, mix: 0, waiting: false, finished: false };
+    } else this.frame = REST_FRAME;
     this.paint();
     if (this.probe) {
       this.meter.sample(now, this.frame);
@@ -209,10 +286,19 @@ export class AsabaMotionRenderer {
         this.options.stats({ ...this.meter.stats(now), clip: this.frame.clip || "idle", pages: this.textures.size, error: this.error });
       }
     }
-    if (this.enabled) this.wake();
+    if (!this.enabled) return;
+    if (this.probe || settling || (this.frame.clip && !this.frame.waiting)) {
+      this.wake();
+    } else {
+      this.clock.pause();
+      this.previous = 0;
+      if (!this.clock.pending && !this.clock.current && this.catalogue.clips.blink) {
+        this.blinkTimer = setTimeout(() => this.wake(), Math.max(0, this.blinkAt - now));
+      }
+    }
   };
   private paint() {
-    if (this.disposed) return;
+    if (this.suspended || this.gl.isContextLost() || this.cssWidth <= 0 || this.cssHeight <= 0) return;
     const gl = this.gl, neutral = this.textures.get(this.catalogue.neutral)?.texture;
     if (!neutral) return;
     const ratio = window.devicePixelRatio || 1;
@@ -251,9 +337,17 @@ export class AsabaMotionRenderer {
   }
   dispose() {
     if (this.disposed) return;
-    this.disposed = true; cancelAnimationFrame(this.raf); this.raf = 0; this.observer.disconnect();
+    this.disposed = true; this.stopScheduling(); this.observer.disconnect();
     document.removeEventListener("visibilitychange", this.visibility); this.canvas.removeEventListener("webglcontextlost", this.lost);
-    for (const entry of this.textures.values()) { entry.abort.abort(); if (entry.texture) this.gl.deleteTexture(entry.texture); }
-    this.textures.clear(); this.gl.deleteBuffer(this.buffer); this.gl.deleteProgram(this.program);
+    this.canvas.removeEventListener("webglcontextrestored", this.restored);
+    this.clearTextures();
+    if (!this.contextLost) { this.gl.deleteBuffer(this.buffer); this.gl.deleteProgram(this.program); }
+  }
+  private clearTextures() {
+    for (const entry of this.textures.values()) {
+      entry.abort.abort();
+      if (entry.texture && !this.contextLost) this.gl.deleteTexture(entry.texture);
+    }
+    this.textures.clear();
   }
 }

@@ -1,0 +1,222 @@
+@layer asaba {
+  .asaba-v2-main--conversation { padding: 0; }
+
+  .asaba-conversation {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    position: relative;
+  }
+
+  .asaba-conversation > .asaba-v2-hub {
+    min-width: 0;
+    padding: 22px 28px;
+  }
+
+  .asaba-conversation .asaba-v2-page-head {
+    flex-wrap: wrap;
+    gap: 8px 16px;
+  }
+
+  .asaba-conversation .asaba-v2-head-actions { flex-wrap: wrap; }
+  .asaba-session-trigger { margin: 0 0 6px -8px; }
+
+  .asaba-session-sidebar {
+    display: flex;
+    flex: 0 0 236px;
+    width: 236px;
+    min-height: 0;
+    flex-direction: column;
+    gap: 10px;
+    padding: 22px 12px 12px;
+    background: var(--v2-soft);
+    border-right: 1px solid var(--v2-border);
+  }
+
+  .asaba-session-dimmer { display: none; }
+  .asaba-session-sidebar-head { display: flex; gap: 6px; }
+  .asaba-session-sidebar-head > :first-child { flex: 1; }
+
+  .asaba-session-list {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+    gap: 5px;
+    overflow: auto;
+    padding: 2px;
+    min-height: 0;
+    scrollbar-width: thin;
+  }
+
+  button.ui-button.asaba-session-archive-toggle {
+    min-height: 0;
+    padding: 4px 9px;
+    border-radius: 6px;
+    color: var(--v2-muted);
+    font-size: 11px;
+  }
+
+  .asaba-session-archive-toggle:hover { background: var(--v2-surface); }
+
+  .asaba-session-archive {
+    margin: 2px 0 4px 9px;
+    padding: 2px;
+    border-radius: 10px;
+    background: var(--v2-surface);
+  }
+
+  .asaba-session-row {
+    min-width: 0;
+    border-radius: 10px;
+  }
+
+  .asaba-session-row:not(.is-editing) {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .asaba-session-row:is(:hover, :focus-within) { background: var(--v2-surface); }
+  .asaba-session-row.is-selected,
+  .asaba-session-current {
+    background: var(--v2-accent-soft);
+    color: var(--v2-accent-ink);
+  }
+
+  .asaba-session-current {
+    margin-inline: 2px;
+    border-radius: 10px;
+    padding: 7px 10px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font-size: 12px;
+  }
+
+  .asaba-session-row > button.asaba-session-select {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
+    min-width: 0;
+    min-height: 52px;
+    gap: 4px;
+    padding: 8px 5px 8px 9px;
+    text-align: left;
+    background: transparent;
+    color: var(--v2-ink);
+    box-shadow: none;
+  }
+
+  .asaba-session-title, .asaba-session-project {
+    display: block;
+    max-width: 100%;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .asaba-session-title { font-weight: 600; }
+  .asaba-session-project {
+    padding-inline: 5px;
+    border-radius: 5px;
+    background: var(--v2-accent-soft);
+    color: var(--v2-accent-ink);
+    font-size: 10px;
+  }
+
+  .asaba-session-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--v2-muted);
+    font-size: 10px;
+  }
+
+  .asaba-session-running {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--v2-accent);
+    animation: asaba-session-pulse 1.5s ease-in-out infinite;
+  }
+
+  @keyframes asaba-session-pulse {
+    50% { box-shadow: 0 0 0 3px var(--v2-accent-soft); opacity: .65; }
+  }
+
+  .asaba-session-actions {
+    display: flex;
+    align-items: center;
+    flex-shrink: 0;
+    padding-right: 4px;
+    opacity: .55;
+  }
+
+  .asaba-session-row:is(:hover, :focus-within, .is-selected) .asaba-session-actions { opacity: 1; }
+  .asaba-session-actions > button.ui-button {
+    width: 24px;
+    min-width: 24px;
+    height: 24px;
+    min-height: 24px;
+    padding: 0;
+  }
+
+  .asaba-session-row:not(.is-editing) .ui-button:focus-visible { outline-offset: -3px; }
+
+  .asaba-session-rename {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    padding: 5px;
+  }
+
+  .asaba-session-rename > input {
+    width: 100%;
+    min-width: 0;
+    padding: 6px;
+    border: 1px solid var(--v2-border);
+    border-radius: 6px;
+    background: var(--v2-surface);
+    color: var(--v2-ink);
+    font: inherit;
+    font-size: 12px;
+  }
+
+  .asaba-session-feedback {
+    margin: 0;
+    padding: 6px;
+    color: var(--v2-muted);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+  }
+  .asaba-session-error { color: var(--v2-danger); }
+
+  @media (width < 1100px) {
+    .asaba-session-sidebar {
+      position: absolute;
+      z-index: 12;
+      inset: 0 auto 0 0;
+      box-shadow: var(--v2-shadow);
+      animation: asaba-session-slide-in .18s ease-out;
+    }
+
+    .asaba-session-dimmer {
+      display: block;
+      position: absolute;
+      inset: 0;
+      z-index: 11;
+      background: rgb(39 37 34 / 24%);
+    }
+  }
+
+  @keyframes asaba-session-slide-in {
+    from { transform: translateX(-100%); }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .asaba-session-sidebar, .asaba-session-running { animation: none; }
+  }
+}

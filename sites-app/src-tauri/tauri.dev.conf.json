@@ -1,5 +1,5 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "个人工作台 Dev",
+  "productName": "浅羽 Dev",
   "identifier": "com.muyuxiaoluo.life-strategy-library.dev"
 }

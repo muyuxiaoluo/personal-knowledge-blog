@@ -5,6 +5,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { ClientInputError } from "./database.mjs";
 import { issueAccessToken, verifyAccessToken } from "./security.mjs";
+import * as mobile from "./mobile-inbox.mjs";
+import { allowMobileChat, handleMobileChat, mobileChatConfig } from "./mobile-chat.mjs";
 
 const maxBodyBytes = 5 * 1024 * 1024;
 const maxBlobBytes = 25 * 1024 * 1024;
@@ -27,8 +29,10 @@ export function createSyncServer({
   logger = console,
   trustProxy = false,
   allowedOrigins = defaultAllowedOrigins,
+  mobileChat = mobileChatConfig({}),
 }) {
   const attempts = new Map();
+  const mobileChatWindows = new Map();
   const cors = createCorsPolicy(allowedOrigins);
 
   const server = http.createServer(async (request, response) => {
@@ -41,6 +45,11 @@ export function createSyncServer({
 
     const url = new URL(request.url || "/", "http://localhost");
     try {
+      const rawPath = (request.url || "/").split("?", 1)[0];
+      if (request.method === "GET" && (rawPath === "/mobile" || rawPath.startsWith("/mobile/"))) {
+        await mobile.serveMobile(rawPath, response, sendJson);
+        return;
+      }
       if (request.method === "GET" && ["/v1/health", "/v3/health"].includes(url.pathname)) {
         sendJson(response, 200, {
           status: "ok",
@@ -103,9 +112,60 @@ export function createSyncServer({
         return;
       }
 
+      if (request.method === "POST" && url.pathname === "/v4/inbox/items") {
+        response.setHeader("Cache-Control", "no-store");
+        const token = request.headers["x-inbox-token"];
+        const writeOnly = token !== undefined;
+        const userId = writeOnly
+          ? mobile.authenticateInboxToken(database, token)
+          : authenticate(request, authSecret, database)?.sub;
+        if (userId == null) {
+          sendJson(response, 401, { error: "登录已过期或投递口令无效。" });
+          return;
+        }
+        const { created, item } = mobile.submitItem(database, Number(userId), await readJson(request, mobile.MAX_INBOX_REQUEST_BYTES));
+        // A write-only token receives an idempotent receipt even when the client ID already exists.
+        sendJson(response, created ? 201 : 200, writeOnly ? { id: item.id, clientId: item.clientId } : item);
+        return;
+      }
+
       const user = authenticate(request, authSecret, database);
       if (!user) {
         sendJson(response, 401, { error: "请先登录。" });
+        return;
+      }
+
+      if (url.pathname.startsWith("/v4/inbox/") || url.pathname.startsWith("/v4/mobile/")) {
+        response.setHeader("Cache-Control", "no-store");
+        const id = Number(user.sub);
+        const ack = /^\/v4\/inbox\/items\/([a-f\d-]{36})\/ack$/.exec(url.pathname);
+        const token = /^\/v4\/inbox\/tokens\/([a-f\d-]{36})$/.exec(url.pathname);
+        if (request.method === "GET" && url.pathname === "/v4/inbox/items") {
+          sendJson(response, 200, mobile.listItems(database, id, url.searchParams));
+        } else if (request.method === "POST" && ack) {
+          const result = mobile.acknowledge(database, id, ack[1], await readJson(request, 8192));
+          sendJson(response, result.status, result.body);
+        } else if (request.method === "GET" && url.pathname === "/v4/inbox/tokens") {
+          sendJson(response, 200, mobile.listTokens(database, id));
+        } else if (request.method === "POST" && url.pathname === "/v4/inbox/tokens") {
+          sendJson(response, 201, mobile.createToken(database, id, await readJson(request, 8192)));
+        } else if (request.method === "DELETE" && token) {
+          const revoked = mobile.revokeToken(database, id, token[1]);
+          sendJson(response, revoked ? 200 : 404, revoked ? { revoked: true } : { error: "找不到此投递口令。" });
+        } else if (request.method === "GET" && url.pathname === "/v4/mobile/snapshot") {
+          sendJson(response, 200, mobile.readSnapshot(database, id));
+        } else if (request.method === "PUT" && url.pathname === "/v4/mobile/snapshot") {
+          const result = mobile.writeSnapshot(database, id, await readJson(request, mobile.MAX_SNAPSHOT_BYTES));
+          sendJson(response, result.status, result.body);
+        } else if (request.method === "POST" && url.pathname === "/v4/mobile/chat") {
+          if (mobileChat.apiKey && !allowMobileChat(mobileChatWindows, id)) {
+            sendJson(response, 429, { error: "手机端对话次数过多，请稍后再试。" });
+          } else {
+            await handleMobileChat(request, response, { user, database, config: mobileChat, readJson, sendJson });
+          }
+        } else {
+          sendJson(response, 404, { error: "接口不存在。" });
+        }
         return;
       }
 
@@ -239,12 +299,20 @@ function authenticate(request, secret, database) {
   return database.isTokenCurrent(userId, user.ver) ? user : null;
 }
 
-async function readJson(request) {
+async function readJson(request, limit = maxBodyBytes) {
+  if (limit !== maxBodyBytes && Number(request.headers["content-length"]) > limit) {
+    request.resume();
+    throw new RequestTooLargeError();
+  }
   const chunks = [];
   let size = 0;
-  for await (const chunk of request) {
+  const stream = limit === maxBodyBytes ? request : request.iterator({ destroyOnReturn: false });
+  for await (const chunk of stream) {
     size += chunk.length;
-    if (size > maxBodyBytes) throw new RequestTooLargeError();
+    if (size > limit) {
+      if (limit !== maxBodyBytes) request.resume();
+      throw new RequestTooLargeError();
+    }
     chunks.push(chunk);
   }
   if (!chunks.length) return {};

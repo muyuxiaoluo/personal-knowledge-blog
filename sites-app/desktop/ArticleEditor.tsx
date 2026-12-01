@@ -1,5 +1,5 @@
 import "./notes-entry.css";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { attachmentUri, type AttachmentRepository } from "../app/data/attachment-repository";
 import { NOTE_SOURCE_OPTIONS, splitNoteTags } from "../app/article-helpers";
 import { preserveCaptureSourceMetadata } from "../app/entertainment-capture";
@@ -9,6 +9,8 @@ import type { ProjectSummary } from "../app/project-types";
 import type { Article } from "../app/types";
 import { Button, SelectMenu } from "./DesktopControls";
 import { MarkdownDocument } from "./MarkdownDocument";
+import { AsabaImageLightbox, transparentEditorPixel, useAsabaImageLightbox } from "./v2/AsabaImageLightbox";
+import { asabaCategoryOptions, asabaNoteCategory, withAsabaNoteCategory, type AsabaNoteView } from "./v2/asabaNoteTaxonomy";
 
 type ArticleEditorMode = "visual" | "markdown";
 type ArticleEditorField = "title" | "body" | "tags" | "sourceUrl";
@@ -21,13 +23,14 @@ type ArticleEditorSelection = {
 };
 type ArticleEditorHistoryEntry = { article: Article; selection: ArticleEditorSelection | null };
 
-export default function ArticleEditor({ draft, attachmentRepository, projects, saving, appendMode = false, variant, onChange, onCancel, onSave }: {
+export default function ArticleEditor({ draft, attachmentRepository, projects, saving, appendMode = false, variant, taxonomyAction, onChange, onCancel, onSave }: {
   draft: Article;
   attachmentRepository: AttachmentRepository;
   projects: ProjectSummary[];
   saving: boolean;
   appendMode?: boolean;
   variant?: "asaba";
+  taxonomyAction?: ReactNode;
   onChange: (article: Article) => void;
   onCancel: () => void;
   onSave: () => void;
@@ -48,6 +51,7 @@ export default function ArticleEditor({ draft, attachmentRepository, projects, s
   const [editorMode, setEditorMode] = useState<ArticleEditorMode>("visual");
   const [pasteStatus, setPasteStatus] = useState("");
   const [tagInput, setTagInput] = useState<string | null>(null);
+  const lightbox = useAsabaImageLightbox(attachmentRepository);
   const category = inferNoteCategory(draft);
   const selectedProjectId = draft.projectId || projects.find((project) => project.title === draft.project)?.id || (draft.project ? `legacy-project:${draft.project}` : "");
   const projectOptions = [{ value: "", label: "不关联项目" }, ...projects.map(({ id, title }) => ({ value: id, label: title }))];
@@ -419,7 +423,8 @@ export default function ArticleEditor({ draft, attachmentRepository, projects, s
               <Button variant={editorMode === "markdown" ? "secondary" : "ghost"} size="small" aria-pressed={editorMode === "markdown"} className={editorMode === "markdown" ? "active" : ""} onClick={() => setEditorMode("markdown")}>Markdown 源码</Button>
             </div>
           </div>
-          <div className={`editor-compose ${editorMode === "markdown" ? "with-preview markdown-mode" : "visual-mode"}`}>
+          <div className={`editor-compose ${editorMode === "markdown" ? "with-preview markdown-mode" : "visual-mode"}`}
+            onClickCapture={variant === "asaba" ? lightbox.openImage : undefined}>
             <div className={`editor-visual-pane ${editorMode === "visual" ? "" : "editor-pane-hidden"}`}>
               <div className="editor-pane-label"><strong>正文</strong><span className={pasteStatus ? "status" : ""}>{pasteStatus || "直接排版输入 · 支持 Ctrl+V 粘贴图片"}</span></div>
               <div ref={richEditorRef} className={`editor-rich-surface desktop-markdown ${draft.body.trim() ? "" : "empty"}`} contentEditable suppressContentEditableWarning role="textbox" aria-label="笔记正文，可直接排版编辑" aria-multiline="true" data-placeholder="从这里开始写。选中文字后可设置标题、加粗、引用、列表和链接。" onInput={syncRichBody} onPaste={(event) => void pasteIntoRichEditor(event)} />
@@ -436,8 +441,9 @@ export default function ArticleEditor({ draft, attachmentRepository, projects, s
           <header className="note-metadata-header"><div><span>笔记信息</span><strong>整理与关联</strong></div><p>写作时随手补充，留空也可以保存。</p></header>
           <fieldset>
             <legend><strong>主分类</strong></legend>
-            {variant === "asaba" ? <SelectMenu label="主分类" value={category} onChange={(value) => update("category", value)}
-              options={NOTE_CATEGORY_OPTIONS.map(({ value, label }) => ({ value, label }))} /> : (
+            {variant === "asaba" ? <SelectMenu label="主分类" value={asabaNoteCategory(draft)}
+              onChange={(value) => commit(withAsabaNoteCategory(draft, value as AsabaNoteView))}
+              options={asabaCategoryOptions} /> : (
               <div className="note-category-picker">
                 {NOTE_CATEGORY_OPTIONS.map((option) => (
                   <button aria-pressed={category === option.value} className={category === option.value ? "active" : ""} type="button"
@@ -448,6 +454,7 @@ export default function ArticleEditor({ draft, attachmentRepository, projects, s
               </div>
             )}
           </fieldset>
+          {taxonomyAction}
           <label className="metadata-topic"><span><strong>自由标签</strong><small>可选，用逗号分隔</small></span><input ref={tagsRef} value={tagInput ?? draft.tags.join("，")} onBeforeInput={(event) => rememberSelection("tags", event.currentTarget)} onBlur={() => setTagInput(null)} onChange={(event) => { setTagInput(event.target.value); update("tags", splitNoteTags(event.target.value)); }} placeholder="沟通，边界，写作" /></label>
           <details className="metadata-more-relations">
             <summary><span><strong>项目与来源</strong><small>需要时再补充</small></span><i><span className="metadata-expand-label">展开</span><span className="metadata-collapse-label">收起</span></i></summary>
@@ -460,6 +467,7 @@ export default function ArticleEditor({ draft, attachmentRepository, projects, s
           <small className="metadata-auto-note">摘要与时间等信息由系统自动维护。</small>
         </aside>
       </div></div>
+      {variant === "asaba" && <AsabaImageLightbox image={lightbox.image} status={lightbox.status} onClose={lightbox.closeImage} />}
     </div>
   );
 }
@@ -468,8 +476,6 @@ type RichMarkdownState = {
   images: Array<{ id: string; source: string }>;
   imageIds: Map<string, string>;
 };
-
-const transparentEditorPixel = "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=";
 
 function richTextToMarkdown(root: HTMLElement) {
   const state: RichMarkdownState = { images: [], imageIds: new Map() };

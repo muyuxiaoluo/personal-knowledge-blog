@@ -455,11 +455,115 @@ test("creates and continues a standalone action, then moves it into and out of a
 
   const project = await repository.get("project-research-direction");
   assert.ok(project);
-  task = await repository.saveTask({ ...task, projectId: project.project.id, direction: project.project.category, status: "later", completedAt: null });
-  assert.equal((await repository.get(project.project.id))?.tasks.some((item) => item.id === task.id), true);
+  await assert.rejects(repository.moveStandaloneTask(task.id, project.project.id), /无法转入项目/);
+  await repository.confirmProject(project.project.id);
+  await repository.moveStandaloneTask(task.id, project.project.id);
+  const transferred = (await repository.get(project.project.id))?.tasks.find((item) => item.id === task.id);
+  assert.ok(transferred);
+  assert.equal(transferred.milestoneId, null);
+  assert.equal(transferred.status, "later");
+  assert.equal(transferred.title, task.title);
+  assert.equal((await repository.listStandaloneTasks()).some((item) => item.id === task.id), false);
+  await assert.rejects(repository.moveStandaloneTask(task.id, project.project.id), /无法转入项目/);
+  task = transferred;
   task = await repository.saveTask({ ...task, projectId: null, milestoneId: null, direction: project.project.category });
   assert.equal(task.direction, project.project.category);
   assert.equal((await repository.listStandaloneTasks()).some((item) => item.id === task.id), true);
+});
+
+test("workspace columns migrate a populated legacy database and both save paths preserve its records", async (context) => {
+  const database = new DatabaseSync(":memory:");
+  context.after(() => database.close());
+  const adapter = new NodeSqliteAdapter(database);
+  await new SqliteProjectRepository(adapter, { seedProjects: initialProjectSeeds }).ready();
+  for (const column of ["workspace_kind", "checkpoint", "runbook_json", "last_checked_at", "mounted_docs_json"]) {
+    database.exec(`ALTER TABLE projects DROP COLUMN ${column}`);
+  }
+  const repository = new SqliteProjectRepository(adapter, { seedProjects: initialProjectSeeds });
+  const all = await repository.list();
+  assert.equal(all.length, initialProjectSeeds.length);
+  assert.ok(all.every((project) => project.workspaceKind === "goal" && project.checkpoint === ""
+    && project.runbook?.length === 0 && project.lastCheckedAt === null && project.mountedDocs?.length === 0 && project.lastProgressAt));
+  const legacy = (await repository.get("project-research-direction"))!;
+  const project = await repository.saveProject({
+    ...legacy.project, workspaceKind: "maintenance", checkpoint: "已检查服务", lastCheckedAt: "2026-11-20T00:00:00Z",
+    runbook: [{ id: "r", label: "看日志", command: "show logs", privateOnly: true }],
+    mountedDocs: ["docs\\进度.md", "docs/进度.md", "C:/outside.md"],
+  });
+  const sameProject = (await repository.get(project.id))!;
+  assert.deepEqual(sameProject.milestones.map(({ id }) => id), legacy.milestones.map(({ id }) => id));
+  assert.deepEqual(sameProject.tasks.map(({ id }) => id), legacy.tasks.map(({ id }) => id));
+  const { workspaceKind, checkpoint, runbook, lastCheckedAt, mountedDocs, ...oldPayload } = project;
+  assert.deepEqual(mountedDocs, ["docs/进度.md"]);
+  await repository.saveWorkspace({ ...oldPayload, title: "旧客户端修改名称" }, legacy.milestones, null);
+  const summary = (await repository.list()).find(({ id }) => id === project.id)!;
+  assert.deepEqual([summary.workspaceKind, summary.checkpoint, summary.runbook, summary.lastCheckedAt], [workspaceKind, checkpoint, runbook, lastCheckedAt]);
+  assert.equal(summary.title, "旧客户端修改名称");
+  assert.deepEqual(summary.mountedDocs, mountedDocs);
+  database.prepare("UPDATE projects SET runbook_json='damaged', mounted_docs_json='damaged' WHERE id=?").run(project.id);
+  assert.deepEqual((await repository.list()).find(({ id }) => id === project.id)?.runbook, []);
+  assert.deepEqual((await repository.get(project.id))?.project.mountedDocs, []);
+});
+
+test("mounted documents are normalized on read and written with the workspace revision only", async (context) => {
+  const database = new DatabaseSync(":memory:");
+  context.after(() => database.close());
+  const repository = new SqliteProjectRepository(new NodeSqliteAdapter(database), { seedProjects: initialProjectSeeds });
+  const active = (await repository.list()).find((project) => !project.isDraft)!;
+  const paths = ["docs\\进度.md", "docs//./进度.md", "@a1b2c3d4/docs/plan.md", "@a1b2c3d4/../outside.md", "@a1b2c3d4/docs/a:b.md", "", " ", "../outside.md", "docs/../file.md",
+    "C:\\outside.md", "\\\\server\\outside.md", "/outside.md", ...Array.from({ length: 18 }, (_, i) => `docs/${i}.markdown`)];
+  const expected = ["docs/进度.md", "@a1b2c3d4/docs/plan.md", ...Array.from({ length: 14 }, (_, i) => `docs/${i}.markdown`)];
+  await repository.updateWorkspaceFields(active.id, { mountedDocs: paths }, active.updatedAt);
+  assert.equal(database.prepare("SELECT mounted_docs_json AS mounted FROM projects WHERE id=?").get(active.id)?.mounted, JSON.stringify(expected));
+  assert.equal(database.prepare("SELECT name FROM sqlite_master WHERE name='articles'").get(), undefined);
+  await assert.rejects(repository.updateWorkspaceFields(active.id, { mountedDocs: [] }, active.updatedAt), /项目已变化/);
+  database.prepare("UPDATE projects SET mounted_docs_json=? WHERE id=?").run(JSON.stringify([null, 42, ...paths]), active.id);
+  const updated = (await repository.get(active.id))!.project;
+  assert.deepEqual(updated.mountedDocs, expected);
+  await repository.updateWorkspaceFields(active.id, { mountedDocs: [] }, updated.updatedAt);
+  assert.deepEqual((await repository.get(active.id))?.project.mountedDocs, []);
+});
+
+test("checkpoint writes retain the full text and keep only a short first line in the timeline", async (context) => {
+  const database = new DatabaseSync(":memory:");
+  context.after(() => database.close());
+  const repository = new SqliteProjectRepository(new NodeSqliteAdapter(database), { seedProjects: initialProjectSeeds });
+  const active = (await repository.list()).find(({ isDraft, status }) => !isDraft && status === "active")!;
+  const firstLine = "进".repeat(71) + "🧭续";
+  const checkpoint = `${firstLine}\r\n下次先检查日志。`;
+  await repository.updateWorkspaceCheckpoint({
+    projectId: active.id, checkpoint: ` 当前断点： 最近巡检结论 : ${checkpoint}  `, actionTitle: "打开日志",
+  }, active.updatedAt);
+  const detail = (await repository.get(active.id))!;
+  assert.equal(detail.project.checkpoint, checkpoint);
+  assert.equal(detail.logs[0].body, `更新项目断点：${"进".repeat(71)}🧭…`);
+  assert.equal(detail.tasks.some(({ title }) => title === "打开日志"), true);
+});
+
+test("deleting a milestone leaves its associated action attached to the project", async (context) => {
+  const database = new DatabaseSync(":memory:");
+  context.after(() => database.close());
+  const repository = new SqliteProjectRepository(new NodeSqliteAdapter(database), { seedProjects: initialProjectSeeds });
+  const detail = (await repository.get("project-research-direction"))!;
+  const task = detail.tasks.find(({ milestoneId }) => milestoneId)!;
+  await repository.removeMilestone(task.milestoneId!);
+  const after = (await repository.get(detail.project.id))!;
+  assert.ok(!after.milestones.some(({ id }) => id === task.milestoneId));
+  assert.equal(after.tasks.find(({ id }) => id === task.id)?.projectId, detail.project.id);
+  assert.equal(after.tasks.find(({ id }) => id === task.id)?.milestoneId, null);
+});
+
+test("project summaries compare progress timestamp instants and skip system adjustment logs", async (context) => {
+  const database = new DatabaseSync(":memory:");
+  context.after(() => database.close());
+  const repository = new SqliteProjectRepository(new NodeSqliteAdapter(database), { seedProjects: initialProjectSeeds });
+  const id = "project-research-direction";
+  await repository.ready();
+  database.prepare("UPDATE projects SET updated_at=? WHERE id=?").run("2026-11-11T15:00:00+08:00", id);
+  const log = database.prepare("INSERT INTO project_logs(id,project_id,kind,body,created_at) VALUES (?,?,?,?,?)");
+  log.run("newer-progress", id, "continuation", "整理实验结果", "2026-11-11 10:00:00");
+  log.run("system-adjustment", id, "plan_revision", "调整顺序", "2026-11-16 10:00:00");
+  assert.equal((await repository.list()).find((item) => item.id === id)?.lastProgressAt, "2026-11-11T10:00:00.000Z");
 });
 
 test("switches staged work to direct without deleting history and allows adaptive work without a review date", async () => {

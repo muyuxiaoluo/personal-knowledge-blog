@@ -1,0 +1,29 @@
+@layer asaba {
+  .asaba-v2-usage {
+    margin-top: 6px;
+    overflow-wrap: anywhere;
+  }
+
+  .asaba-v2-usage summary {
+    cursor: pointer;
+    list-style: none;
+    width: fit-content;
+  }
+
+  .asaba-v2-usage summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .asaba-v2-usage summary:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .asaba-v2-usage-calls {
+    margin: 5px 0 0;
+    padding: 2px 0 2px 9px;
+    border-inline-start: 1px solid var(--v2-border, var(--ui-border));
+    list-style: none;
+    line-height: 1.7;
+  }
+}

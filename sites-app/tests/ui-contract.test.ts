@@ -33,6 +33,13 @@ test("UI guard protects component priority over page selectors", () => {
   assert.equal(inspectStyleEntry("@layer controls, pages, visual;").length, 1);
 });
 
+test("desktop UI guard allows the Asaba layer above shared controls", () => {
+  const order = "@layer pages, visual, controls, asaba;";
+  assert.deepEqual(inspectStyleEntry(`${order} @import "./styles/asaba-shell.css";`, "desktop.css"), []);
+  assert.equal(inspectStyleEntry("@layer pages, visual, asaba, controls;", "desktop.css").length, 1);
+  assert.equal(inspectStyleEntry("@layer pages, visual, controls;", "desktop.css").length, 1);
+});
+
 test("health AI styling uses the shared light card contrast", () => {
   const styles = readFileSync(new URL("../desktop/styles/health.css", import.meta.url), "utf8");
   assert.match(styles, /\.health-ai-card\s*\{[^}]*color:\s*var\(--ink\)/s);

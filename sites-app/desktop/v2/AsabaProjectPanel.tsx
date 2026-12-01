@@ -1,43 +1,49 @@
-import { isTauri } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
-import { useState, type FormEvent } from "react";
+import { useState } from "react";
 import type { SqliteArticleRepository } from "../../app/data/sqlite-article-repository";
 import type { SqliteProjectRepository } from "../../app/data/sqlite-project-repository";
-import type { Milestone, ProjectDetail, ProjectStatus } from "../../app/project-types";
-import { companionApi } from "../companionApi";
+import type { Milestone, ProjectDetail, ProjectStatus, ProjectWorkspaceKind } from "../../app/project-types";
 import { Button, SelectMenu } from "../DesktopControls";
+import { AsabaProjectActions } from "./AsabaProjectActions";
+import { AsabaProjectDocReader } from "./AsabaProjectDocReader";
+import { AsabaProjectDocsSection } from "./AsabaProjectDocsSection";
+import { AsabaProjectFolders } from "./AsabaProjectFolders";
 import AsabaProjectMilestones from "./AsabaProjectMilestones";
+import { AsabaProjectOverview } from "./AsabaProjectOverview";
+import { AsabaProjectRunbook } from "./AsabaProjectRunbook";
 import AsabaProjectTimeline from "./AsabaProjectTimeline";
+import { lastCheckpointSyncAt, workspaceKindOptions, type ProjectQuestion } from "./asabaProjectList";
 
-const projectStates: Record<ProjectStatus, string> = { active: "推进中", paused: "暂停", completed: "已归档" };
-const options = (labels: Record<string, string>) => Object.entries(labels).map(([value, label]) => ({ value, label }));
+const projectStates: Record<ProjectStatus, string> = { active: "启用", paused: "暂停", completed: "已归档" };
+const stateOptions = Object.entries(projectStates).map(([value, label]) => ({ value, label }));
 
 type Props = {
   detail: ProjectDetail;
   repository: SqliteProjectRepository;
   articles: SqliteArticleRepository;
+  lastProgressAt: string;
   revision: number;
-  folder: string | null | undefined;
+  folders: string[] | undefined;
   agentBusy: boolean;
   onChange: () => void;
-  onFolderChange: (folder: string | null) => void;
-  onAnalyze: () => void;
-  onAsk: () => void;
+  onFolderChange: (folders: string[]) => void;
+  onAsk: (question: ProjectQuestion) => void;
+  onChat: (prompt: string, draft?: boolean) => void;
   onOpenNote: (id: string) => void;
   onClose: () => void;
   onNotice: (message: string) => void;
 };
 
-export default function AsabaProjectPanel({ detail, repository, articles, revision, folder, agentBusy, onChange, onFolderChange, onAnalyze, onAsk, onOpenNote, onClose, onNotice }: Props) {
-  const { project, milestones, tasks, logs } = detail;
-  const [goal, setGoal] = useState<string | null>(null);
-  const [action, setAction] = useState("");
+export default function AsabaProjectPanel({ detail, repository, articles, lastProgressAt, revision, folders,
+  agentBusy, onChange, onFolderChange, onAsk, onChat, onOpenNote, onClose, onNotice }: Props) {
+  const { project, milestones, logs } = detail;
+  const kind = project.workspaceKind ?? "goal";
+  const maintenance = kind === "maintenance";
+  const [name, setName] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [folderBusy, setFolderBusy] = useState(false);
-  const openTasks = tasks.filter(({ status }) => status !== "done" && status !== "cancelled");
-  const desktop = isTauri();
+  const [documentPath, setDocumentPath] = useState<string | null>(null);
 
-  async function mutate(operation: () => Promise<void>, fallback: string) {
+  async function mutate(operation: () => Promise<unknown>, fallback: string) {
     if (busy) return false;
     setBusy(true);
     try {
@@ -52,13 +58,8 @@ export default function AsabaProjectPanel({ detail, repository, articles, revisi
     }
   }
 
-  function saveGoal(event: FormEvent) {
-    event.preventDefault();
-    if (!goal?.trim()) return;
-    void mutate(async () => {
-      await repository.saveProject({ ...project, outcome: goal }, true);
-      setGoal(null);
-    }, "保存项目目标失败。");
+  function saveFields(fields: Parameters<SqliteProjectRepository["updateWorkspaceFields"]>[1], expected = project.updatedAt) {
+    return mutate(() => repository.updateWorkspaceFields(project.id, fields, expected), "保存项目设置失败。");
   }
 
   function saveMilestone(draft: Milestone, original?: Milestone) {
@@ -72,40 +73,8 @@ export default function AsabaProjectPanel({ detail, repository, articles, revisi
     }, "保存里程碑失败。");
   }
 
-  function addAction(event: FormEvent) {
-    event.preventDefault();
-    if (!action.trim()) return;
-    const now = new Date().toISOString();
-    const current = milestones.find(({ status }) => status === "current");
-    const milestoneId = current?.id ?? null;
-    const hasNext = openTasks.some((task) => task.status === "next" && (project.planningMode !== "adaptive" || task.milestoneId === milestoneId));
-    void mutate(async () => {
-      await repository.saveTask({
-        id: "", projectId: project.id, milestoneId, direction: project.category,
-        title: action.trim(), actionType: "organize", definitionOfDone: "", steps: [],
-        currentFocus: "", details: "", benefit: "", dueDate: "", status: hasNext ? "later" : "next",
-        waitingFor: "", resumeAction: "", context: "anywhere",
-        sortOrder: Math.max(0, ...tasks.map(({ sortOrder }) => sortOrder)) + 10,
-        createdAt: now, updatedAt: now, completedAt: null,
-      });
-      setAction("");
-    }, "添加行动失败。");
-  }
-
-  async function changeFolder(remove = false) {
-    if (folderBusy) return;
-    setFolderBusy(true);
-    try {
-      const selected = remove ? "" : await open({ directory: true, multiple: false, title: "选择项目本地文件夹" });
-      if (typeof selected !== "string") return;
-      const saved = await companionApi.bindRepository(project.id, selected);
-      onFolderChange(saved);
-      onNotice(saved ? "项目文件夹已绑定。" : "项目文件夹已解除绑定。");
-    } catch (error) {
-      onNotice(typeof error === "string" ? error : "无法更新项目文件夹。");
-    } finally {
-      setFolderBusy(false);
-    }
+  if (folders?.length && documentPath) {
+    return <AsabaProjectDocReader projectId={project.id} path={documentPath} onClose={() => setDocumentPath(null)} />;
   }
 
   return (
@@ -113,70 +82,48 @@ export default function AsabaProjectPanel({ detail, repository, articles, revisi
       <header className="asaba-v2-page-head asaba-v2-project-detail-head">
         <div>
           <Button size="small" variant="ghost" onClick={onClose}>← 返回项目列表</Button>
-          <h1>{project.title}</h1>
+          {name === null ? <div className="asaba-v2-project-title-line">
+            <h1>{project.title}</h1>
+            <Button size="small" variant="ghost" disabled={busy} onClick={() => setName(project.title)}>重命名项目</Button>
+          </div> : <form className="asaba-v2-quick-add" onSubmit={async (event) => {
+            event.preventDefault();
+            if (name.trim() && await saveFields({ title: name })) setName(null);
+          }}>
+            <input autoFocus aria-label="项目名称" value={name} maxLength={160} onChange={(event) => setName(event.target.value)} />
+            <Button size="small" type="submit" disabled={busy || !name.trim()}>保存</Button>
+            <Button size="small" variant="ghost" disabled={busy} onClick={() => setName(null)}>取消</Button>
+          </form>}
         </div>
         <div className="asaba-v2-head-actions">
-          <SelectMenu label="项目状态" value={project.status} options={options(projectStates)} disabled={busy} onChange={(value) => {
+          <SelectMenu label="项目形态" value={kind} options={workspaceKindOptions} disabled={busy}
+            onChange={(value) => { if (value !== kind) void saveFields({ workspaceKind: value as ProjectWorkspaceKind }); }} />
+          <SelectMenu label="项目状态" value={project.status} options={stateOptions} disabled={busy} onChange={(value) => {
             const next = value as ProjectStatus;
-            if (next !== project.status) void mutate(async () => {
-              await repository.updateProjectStatus(project.id, next, `项目状态改为「${projectStates[next]}」。`);
-            }, "更新项目状态失败。");
+            if (next !== project.status) void mutate(() => repository.updateProjectStatus(project.id, next, `项目状态改为「${projectStates[next]}」。`), "更新项目状态失败。");
           }} />
-          <Button size="small" variant="secondary" disabled={agentBusy} onClick={onAsk}>问浅羽</Button>
+          {!maintenance && <Button size="small" variant="secondary" disabled={agentBusy} onClick={() => onAsk("progress")}>问浅羽</Button>}
         </div>
       </header>
       <div className="asaba-v2-project-detail-layout">
         <div className="asaba-v2-project-column">
-          <section className="asaba-v2-card asaba-v2-detail-group">
-            <h2 className="asaba-v2-card-title">项目目标</h2>
-            {goal === null ? (
-              <>
-                <p className="asaba-v2-card-summary">{project.outcome || "暂无目标说明"}</p>
-                <Button size="small" variant="ghost" disabled={busy} onClick={() => setGoal(project.outcome)}>编辑目标</Button>
-              </>
-            ) : (
-              <form className="asaba-v2-inline-form" onSubmit={saveGoal}>
-                <label className="asaba-v2-field">项目目标<textarea rows={3} value={goal} onChange={(event) => setGoal(event.target.value)} /></label>
-                <div className="asaba-v2-card-actions">
-                  <Button size="small" type="submit" disabled={busy || !goal.trim()}>保存目标</Button>
-                  <Button size="small" variant="ghost" disabled={busy} onClick={() => setGoal(null)}>取消</Button>
-                </div>
-              </form>
-            )}
-          </section>
-          <section className="asaba-v2-card asaba-v2-detail-group">
-            <h2 className="asaba-v2-card-title">本地文件夹</h2>
-            <p className="asaba-v2-folder-path" title={folder || undefined}>{folder === undefined ? "正在读取绑定…" : folder || "尚未绑定"}</p>
-            <div className="asaba-v2-card-actions">
-              <Button size="small" disabled={!desktop || folderBusy} onClick={() => void changeFolder()}>{folder ? "更换文件夹" : "绑定文件夹"}</Button>
-              {folder && <>
-                <Button size="small" variant="ghost" disabled={folderBusy} onClick={() => void changeFolder(true)}>解除绑定</Button>
-                <Button size="small" variant="ghost" disabled={agentBusy || folderBusy} onClick={onAnalyze}>让浅羽读文件夹分析</Button>
-              </>}
-            </div>
-          </section>
-          <section className="asaba-v2-card asaba-v2-detail-group">
-            <h2 className="asaba-v2-card-title">待办行动</h2>
-            {openTasks.length === 0 && <p className="asaba-v2-card-meta">暂无未完成行动</p>}
-            {openTasks.map((task) => (
-              <div key={task.id} className="asaba-v2-task-row">
-                <div><strong>{task.title}</strong>{task.waitingFor && <small>等待：{task.waitingFor}</small>}</div>
-                <div className="asaba-v2-card-actions">
-                  <Button size="small" variant="ghost" disabled={busy} onClick={() => void mutate(() => repository.completeTask(task.id, "在浅羽中枢完成该行动"), "完成行动失败。")}>完成</Button>
-                  <Button size="small" variant="ghost" disabled={busy} onClick={() => void mutate(() => repository.updateTaskStatus(task.id, "cancelled"), "取消行动失败。")}>取消行动</Button>
-                </div>
-              </div>
-            ))}
-            <form className="asaba-v2-quick-add" onSubmit={addAction}>
-              <input aria-label="新行动" value={action} placeholder="下一步要做什么？" onChange={(event) => setAction(event.target.value)} />
-              <Button size="small" type="submit" disabled={busy || !action.trim()}>添加行动</Button>
-            </form>
-          </section>
-          <AsabaProjectMilestones projectId={project.id} milestones={milestones} busy={busy} onSave={saveMilestone} />
+          <AsabaProjectOverview key={`overview-${kind}`} project={project} lastProgressAt={lastProgressAt} busy={busy} agentBusy={agentBusy} onAsk={onAsk}
+            onSaveOutcome={(outcome) => saveFields({ outcome })}
+            onSaveCheckpoint={(checkpoint, markChecked) => mutate(() => repository.updateWorkspaceCheckpoint({
+              projectId: project.id, checkpoint, markChecked,
+            }, project.updatedAt), "保存断点失败。")} />
+          {maintenance && <AsabaProjectRunbook items={project.runbook ?? []} busy={busy} onNotice={onNotice} onSave={(runbook) => saveFields({ runbook })} />}
+          <AsabaProjectFolders projectId={project.id} folders={folders} maintenance={maintenance} agentBusy={agentBusy} onNotice={onNotice}
+            onChange={onFolderChange} onBusy={setFolderBusy} onAsk={() => onAsk("folder")}
+            onCodex={() => onChat(`我想让 Codex 修改项目「${project.title}」（项目 ID：${project.id}）的功能，具体需求是：`, true)} />
+          <AsabaProjectActions key={`actions-${kind}`} detail={detail} repository={repository} busy={busy} agentBusy={agentBusy} mutate={mutate} onChat={onChat} />
+          {!maintenance && <AsabaProjectMilestones projectId={project.id} milestones={milestones} busy={busy} onSave={saveMilestone}
+            onRemove={(id) => mutate(() => repository.removeMilestone(id), "删除里程碑失败。")} />}
         </div>
-        <AsabaProjectTimeline projectId={project.id} logs={logs} repository={articles} revision={revision} busy={busy}
-          onRecord={(body) => mutate(async () => { await repository.addLog(project.id, body); }, "记录进展失败。")}
-          onOpenNote={onOpenNote} />
+        <AsabaProjectTimeline projectId={project.id} projectTitle={project.title} logs={logs} repository={articles} revision={revision} busy={busy} maintenance={maintenance}
+          afterNotes={(!!folders?.length || !!project.mountedDocs?.length) && <AsabaProjectDocsSection key={JSON.stringify(folders)} project={project} checkpointAt={lastCheckpointSyncAt(project, logs)}
+            canMount={Boolean(folders?.length)} busy={busy || folderBusy} agentBusy={agentBusy} onOpen={setDocumentPath} onChat={onChat}
+            onSave={(mountedDocs, expected) => saveFields({ mountedDocs }, expected)} />}
+          onRecord={(body) => mutate(() => repository.addLog(project.id, body), "记录进展失败。")} onOpenNote={onOpenNote} />
       </div>
     </section>
   );

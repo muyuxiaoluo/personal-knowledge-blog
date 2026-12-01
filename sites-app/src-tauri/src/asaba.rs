@@ -12,10 +12,10 @@ use uuid::Uuid;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Segment {
+pub(super) struct Segment {
     application: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    window_title: String,
+    pub(super) window_title: String,
     started_at: String,
     ended_at: String,
 }
@@ -46,12 +46,13 @@ struct Observer {
     source_at: Option<Instant>,
     browser: Option<DesktopActivity>,
     last_timeline_sample: Option<Instant>,
-    last_timeline_save: Option<Instant>,
+    last_timeline_write: Option<Instant>,
+    timeline_dirty: bool,
     focus_since: Option<(String, Instant)>,
 }
 
 #[derive(Default)]
-pub(crate) struct AsabaObserver(Mutex<Observer>);
+pub(crate) struct AsabaObserver(Mutex<Observer>, tokio::sync::Notify);
 
 pub(super) fn data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     app.path()
@@ -104,6 +105,22 @@ impl Observer {
     fn commit(&mut self, dir: &Path, next: Journal) -> Result<(), String> {
         write_json(&dir.join("activity.json"), &next)?;
         self.journal = Some(next);
+        self.timeline_dirty = false;
+        self.last_timeline_write = Some(Instant::now());
+        Ok(())
+    }
+    #[cfg(windows)]
+    fn flush_timeline(&mut self, dir: &Path, now: Instant, force: bool) -> Result<(), String> {
+        if self.timeline_dirty
+            && (force
+                || self.last_timeline_write.is_none_or(|last| {
+                    now.saturating_duration_since(last) >= Duration::from_secs(20)
+                }))
+        {
+            self.last_timeline_write = Some(now);
+            write_json(&dir.join("activity.json"), self.journal())?;
+            self.timeline_dirty = false;
+        }
         Ok(())
     }
 }
@@ -233,11 +250,7 @@ pub(crate) fn asaba_observation(
     match operation.as_str() {
         "status" => return Ok(status(&state)),
         "enable" => next.enabled = true,
-        "pause" => {
-            next.enabled = false;
-            state.browser = None;
-            state.last_timeline_sample = None;
-        }
+        "pause" => next.enabled = false,
         "game" => {
             let source = state.source.as_ref().ok_or("请先切到游戏，再打开浅羽。")?;
             if is_browser(&source.application) {
@@ -263,7 +276,15 @@ pub(crate) fn asaba_observation(
         "forget_browser" => state.browser = None,
         _ => return Err("无法识别这项观察设置。".into()),
     }
+    let changed = next.enabled != state.journal().enabled;
     state.commit(&dir, next)?;
+    if operation == "pause" {
+        state.browser = None;
+        state.last_timeline_sample = None;
+    }
+    if changed {
+        observer.1.notify_one();
+    }
     Ok(status(&state))
 }
 
@@ -348,18 +369,18 @@ fn record_segment(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WindowTimeline {
-    enabled: bool,
-    supported: bool,
+    pub(super) enabled: bool,
+    pub(super) supported: bool,
     day: String,
-    applications: Vec<ApplicationTime>,
-    recent: Vec<Segment>,
+    pub(super) applications: Vec<ApplicationTime>,
+    pub(super) recent: Vec<Segment>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ApplicationTime {
-    application: String,
-    seconds: u64,
+pub(super) struct ApplicationTime {
+    pub(super) application: String,
+    pub(super) seconds: u64,
 }
 
 fn summarize_timeline(journal: &Journal, today: String) -> WindowTimeline {
@@ -452,6 +473,7 @@ pub(crate) fn asaba_set_window_timeline(
         journal.enabled = enabled;
         state.commit(&dir, journal)?;
         state.last_timeline_sample = None;
+        observer.1.notify_one();
     }
     Ok(summarize_timeline(state.journal(), date()))
 }
@@ -484,7 +506,7 @@ pub(super) fn capture_window(app: &tauri::AppHandle) -> Result<DesktopActivity, 
 }
 
 #[cfg(windows)]
-fn tick(app: &tauri::AppHandle) -> Result<(), String> {
+fn tick(app: &tauri::AppHandle) -> Result<Duration, String> {
     let dir = data_dir(app)?;
     let observer = app.state::<AsabaObserver>();
     let current = activity();
@@ -511,46 +533,48 @@ fn tick(app: &tauri::AppHandle) -> Result<(), String> {
     {
         state.focus_since = Some((current.application.clone(), sampled_at));
     }
-    if !enabled || !external {
+    let title = (enabled && external).then(|| window_title(&current.title));
+    if let Some(title) = title.filter(|title| !title.is_empty()) {
+        let continuous = state
+            .last_timeline_sample
+            .replace(sampled_at)
+            .is_some_and(|last| sampled_at.duration_since(last) < Duration::from_secs(7));
+        let journal = state.journal.as_mut().expect("initialized journal");
+        record_segment(
+            journal,
+            &date(),
+            &current.application,
+            &title,
+            &timestamp(),
+            continuous,
+        );
+        state.timeline_dirty = true;
+    } else {
         state.last_timeline_sample = None;
-        return Ok(());
     }
-    let title = window_title(&current.title);
-    if title.is_empty() {
-        state.last_timeline_sample = None;
-        return Ok(());
-    }
-    let continuous = state
-        .last_timeline_sample
-        .replace(sampled_at)
-        .is_some_and(|last| sampled_at.duration_since(last) < Duration::from_secs(7));
-    let journal = state.journal.as_mut().expect("initialized journal");
-    let new_segment = record_segment(
-        journal,
-        &date(),
-        &current.application,
-        &title,
-        &timestamp(),
-        continuous,
-    );
-    if new_segment
-        || state
-            .last_timeline_save
-            .is_none_or(|at| at.elapsed() >= Duration::from_secs(12))
-    {
-        write_json(&dir.join("activity.json"), state.journal())?;
-        state.last_timeline_save = Some(sampled_at);
-    }
-    Ok(())
+    state.flush_timeline(&dir, sampled_at, false)?;
+    let pet_visible = app.state::<crate::companion_stage::PetStage>().is_visible();
+    Ok(Duration::from_secs(if !current.available || current.idle_seconds >= 180 {
+        10
+    } else if !enabled && !pet_visible {
+        5
+    } else {
+        2
+    }))
 }
 
 pub(crate) fn start(app: tauri::AppHandle) {
     #[cfg(windows)]
     tauri::async_runtime::spawn(async move {
+        let app = std::sync::Arc::new(app);
+        let observer = app.state::<AsabaObserver>();
         loop {
             let handle = app.clone();
-            let _ = tauri::async_runtime::spawn_blocking(move || tick(&handle)).await;
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            let delay = match tauri::async_runtime::spawn_blocking(move || tick(&handle)).await {
+                Ok(Ok(delay)) => delay,
+                _ => Duration::from_secs(10),
+            };
+            let _ = tokio::time::timeout(delay, observer.1.notified()).await;
         }
     });
     #[cfg(not(windows))]
@@ -567,7 +591,17 @@ pub(super) fn pause(app: &tauri::AppHandle) -> Result<(), String> {
     state.commit(&dir, next)?;
     state.last_timeline_sample = None;
     state.browser = None;
+    observer.1.notify_one();
     Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn flush_timeline(app: &tauri::AppHandle) -> Result<(), String> {
+    app.state::<AsabaObserver>()
+        .0
+        .lock()
+        .map_err(|_| "窗口时间轴暂不可用。")?
+        .flush_timeline(&data_dir(app)?, Instant::now(), true)
 }
 
 #[tauri::command]
@@ -642,6 +676,56 @@ pub(super) fn save_recap(app: &tauri::AppHandle, recap: &Recap) -> Result<(), St
 #[cfg(test)]
 mod timeline_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn timeline_batches_title_changes_and_flushes_immediately_when_paused() {
+        let dir = std::env::temp_dir().join(format!("asaba-timeline-{}", Uuid::new_v4()));
+        let path = dir.join("activity.json");
+        let mut observer = Observer::default();
+        observer
+            .commit(
+                &dir,
+                Journal {
+                    enabled: true,
+                    ..Journal::default()
+                },
+            )
+            .unwrap();
+        let start = observer.last_timeline_write.unwrap();
+        for second in 0..2 {
+            record_segment(
+                observer.journal.as_mut().unwrap(),
+                "2026-11-25",
+                "editor.exe",
+                &format!("page {second}"),
+                &format!("2026-11-25T02:00:0{second}+00:00"),
+                true,
+            );
+            observer.timeline_dirty = true;
+            observer
+                .flush_timeline(&dir, start + Duration::from_secs(second), false)
+                .unwrap();
+        }
+        assert!(read_json::<Journal>(&path).unwrap().segments.is_empty());
+        observer
+            .flush_timeline(&dir, start + Duration::from_secs(20), false)
+            .unwrap();
+        assert_eq!(read_json::<Journal>(&path).unwrap().segments.len(), 2);
+
+        let mut paused = observer.journal().clone();
+        paused.enabled = false;
+        paused.segments.last_mut().unwrap().ended_at = "2026-11-25T02:00:03+00:00".into();
+        observer.commit(&dir, paused).unwrap();
+        let saved = read_json::<Journal>(&path).unwrap();
+        assert!(!saved.enabled);
+        assert_eq!(
+            saved.segments.last().unwrap().ended_at,
+            "2026-11-25T02:00:03+00:00"
+        );
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn window_titles_are_clean_and_bounded() {

@@ -19,6 +19,13 @@ export function useAsabaProvider(onNotice: (message: string) => void) {
   const balanceRequest = useRef(0);
   const official = isDeepSeekOfficial(settings.apiBaseUrl);
 
+  useEffect(() => {
+    void invoke("asaba_heartbeat_sync_provider", {
+      apiBaseUrl: settings.apiBaseUrl,
+      model: settings.model || null,
+    }).catch(() => {});
+  }, [settings.apiBaseUrl, settings.model]);
+
   const refreshBalance = useCallback(async (silent = false) => {
     if (!official) return;
     const request = ++balanceRequest.current;

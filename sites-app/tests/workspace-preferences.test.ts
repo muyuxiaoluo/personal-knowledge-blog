@@ -85,7 +85,7 @@ test("stores device health reminder preferences with safe defaults", async () =>
 });
 
 test("formats workspace titles and imports legacy quick links without rewriting storage", () => {
-  assert.equal(workspaceTitle(""), "个人工作台");
+  assert.equal(workspaceTitle(""), "浅羽（Asaba）");
   assert.equal(workspaceTitle("  小洛 "), "小洛");
   assert.equal(normalizeDisplayName("一".repeat(30)).length, 24);
   assert.equal([...normalizeDisplayName("😀".repeat(30))].length, 24);

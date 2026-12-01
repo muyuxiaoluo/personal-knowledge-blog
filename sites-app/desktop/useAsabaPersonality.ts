@@ -26,9 +26,6 @@ export function useAsabaPersonality(options: Options) {
 
   useEffect(() => () => window.clearTimeout(dismiss.current), []);
   useEffect(() => {
-    if (options.quiet) setMoment(null);
-  }, [options.quiet]);
-  useEffect(() => {
     if (options.reaction !== "pat" || performance.now() - lastPat.current < 15_000) return;
     lastPat.current = performance.now();
     show("pat", false);
@@ -42,11 +39,23 @@ export function useAsabaPersonality(options: Options) {
     result.current = options.resultId;
   }, [options.resultId]);
   useEffect(() => {
-    const timer = window.setInterval(() => show(asabaPlayKind(turn.current, new Date().getHours()), true), 15_000);
-    const visibility = () => { if (document.hidden) setMoment(null); };
-    document.addEventListener("visibilitychange", visibility);
-    return () => { window.clearInterval(timer); document.removeEventListener("visibilitychange", visibility); };
-  }, []);
+    let timer: number | undefined;
+    const update = () => {
+      window.clearInterval(timer);
+      if (options.enabled && !options.quiet && !document.hidden) {
+        timer = window.setInterval(() => show(asabaPlayKind(turn.current, new Date().getHours()), true), 15_000);
+      } else {
+        window.clearTimeout(dismiss.current);
+        setMoment(null);
+      }
+    };
+    update();
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", update);
+    };
+  }, [options.enabled, options.quiet]);
 
   return { moment, play: () => show(asabaPlayKind(turn.current, new Date().getHours()), false) };
 }

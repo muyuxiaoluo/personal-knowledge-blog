@@ -1,5 +1,8 @@
 @layer controls;
 @import "./styles/controls.css" layer(controls);
+@import "./v2/asaba-usage.css";
+@import "./v2/asaba-visuals.css";
+@import "./companion/companion-quick-hub.css";
 
 :root {
   color-scheme: light;
@@ -51,27 +54,6 @@ body { color: var(--ui-ink); font: 13px/1.55 "Segoe UI", "Microsoft YaHei UI", s
 .asaba-avatar { display: block; width: 100%; height: 100%; object-fit: contain; filter: drop-shadow(0 4px 6px rgba(48, 39, 28, 0.18)); }
 .asaba-motion-canvas { position: absolute; inset: 0; }
 .asaba-motion-probe { position: fixed; left: 0; top: 0; width: 126px; z-index: 100; padding: 5px; white-space: pre-line; background: #272522ee; color: #fff; font: 10px/1.45 monospace; pointer-events: none; }
-
-.asaba-pet-status-dot {
-  position: absolute;
-  right: 16px;
-  bottom: 12px;
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: var(--ui-primary);
-  border: 2px solid #ffffff;
-  box-shadow: 0 2px 5px rgba(75, 123, 236, 0.32);
-  pointer-events: none;
-}
-.asaba-pet-status-dot.is-active {
-  background: var(--asaba-warm);
-  animation: asaba-dot-pulse 1.4s ease-in-out infinite;
-}
-@keyframes asaba-dot-pulse {
-  0%, 100% { transform: scale(1); opacity: 1; }
-  50% { transform: scale(1.28); opacity: 0.65; }
-}
 
 .asaba-affection { position: absolute; inset: 0; pointer-events: none; color: var(--asaba-warm); }
 .asaba-affection i { position: absolute; top: 18px; left: 12px; font: 18px Georgia, serif; animation: asaba-heart 1.1s ease-out both; }
@@ -143,10 +125,39 @@ body { color: var(--ui-ink); font: 13px/1.55 "Segoe UI", "Microsoft YaHei UI", s
 .asaba-smalltalk[data-side="left"]::after { right: -6px; border-bottom: 0; border-left: 0; }
 .asaba-smalltalk[data-side="right"]::after { left: -6px; border-top: 0; border-right: 0; }
 
+.asaba-heartbeat-bubble {
+  width: 248px;
+  height: 84px;
+  padding: 0;
+  background: #f8f6f2;
+  pointer-events: auto;
+}
+.asaba-heartbeat-bubble::after { background: #f8f6f2; }
+.asaba-heartbeat-bubble[data-fading="true"] {
+  animation: asaba-heartbeat-fade 180ms ease-out both;
+  pointer-events: none;
+}
+@keyframes asaba-heartbeat-fade {
+  to { opacity: 0; }
+}
+.asaba-heartbeat-bubble .asaba-heartbeat-open {
+  width: 100%;
+  height: 100%;
+  justify-content: flex-start;
+  padding: 10px 34px 10px 12px;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.asaba-heartbeat-close {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+}
+
 /* Style A Warm Editorial Spotlight Bubble */
 .asaba-bubble.asaba-spotlight {
   position: absolute;
-  width: 344px;
+  width: 332px;
   max-height: min(460px, var(--asaba-cap));
   display: flex;
   flex-direction: column;
@@ -189,7 +200,6 @@ body { color: var(--ui-ink); font: 13px/1.55 "Segoe UI", "Microsoft YaHei UI", s
 }
 .asaba-heading > div { flex: 1; min-width: 0; display: grid; line-height: 1.25; }
 .asaba-heading strong { font-size: 14px; }
-.asaba-heading small { color: var(--ui-muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .asaba-feather {
   display: grid;
   place-items: center;
@@ -211,17 +221,6 @@ body { color: var(--ui-ink); font: 13px/1.55 "Segoe UI", "Microsoft YaHei UI", s
   scrollbar-width: thin;
 }
 
-.asaba-spotlight-hint {
-  margin: 0;
-  padding: 10px 12px;
-  border-radius: 12px;
-  background: #ffffff;
-  border: 1px solid var(--asaba-rim);
-  color: var(--ui-muted);
-  font-size: 12.5px;
-  line-height: 1.55;
-}
-
 .asaba-spotlight-thread {
   display: flex;
   flex-direction: column;
@@ -237,25 +236,6 @@ body { color: var(--ui-ink); font: 13px/1.55 "Segoe UI", "Microsoft YaHei UI", s
   color: var(--asaba-accent-ink);
   font-size: 12.5px;
   overflow-wrap: anywhere;
-}
-
-.asaba-spotlight-tools {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-}
-.asaba-spotlight-tools span {
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--ui-surface-soft);
-  border: 1px solid var(--asaba-rim);
-  color: var(--ui-muted);
-  font-size: 11px;
-}
-.asaba-spotlight-tools span.is-done {
-  color: #2f7d57;
-  background: #e9f6ef;
-  border-color: transparent;
 }
 
 .asaba-spotlight-reply {

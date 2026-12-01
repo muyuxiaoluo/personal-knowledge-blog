@@ -21,7 +21,8 @@ export function MealPhotoPanel({ repository, date, dirty, hasKey, onConfirmed, o
   useEffect(() => {
     let active = true;
     const update = () => { if (active) void refresh().catch(() => { if (active) setMessage("读取餐食照片失败，请重试。"); }); };
-    update(); const timer = window.setInterval(update, 5000);
+    update();
+    const timer = window.setInterval(() => { if (!document.hidden) update(); }, 5000);
     return () => { active = false; window.clearInterval(timer); };
   }, [refresh]);
   const recognize = async (photo: MealPhoto) => {

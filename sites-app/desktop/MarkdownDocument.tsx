@@ -11,21 +11,23 @@ type MarkdownDocumentProps = {
   title?: string;
   attachmentRepository?: AttachmentRepository;
   onAttachmentReady?: () => void;
+  localReadOnly?: boolean;
 };
 
-export function MarkdownDocument({ body, title, attachmentRepository, onAttachmentReady }: MarkdownDocumentProps) {
+export function MarkdownDocument({ body, title, attachmentRepository, onAttachmentReady, localReadOnly = false }: MarkdownDocumentProps) {
   const components = useMemo<Components>(() => ({
-    a: ({ children, ...props }) => (
-      <a {...props} target="_blank" rel="noreferrer">{children}</a>
-    ),
+    a: ({ children, ...props }) => localReadOnly
+      ? <span>{children}</span>
+      : <a {...props} target="_blank" rel="noreferrer">{children}</a>,
     input: (props) => <input {...props} disabled />,
     img: (props) => {
+      if (localReadOnly) return props.alt ? <span>{props.alt}</span> : null;
       const attachmentId = attachmentIdFromUri(String(props.src || ""));
       return attachmentId && attachmentRepository
         ? <AttachmentImage {...props} attachmentId={attachmentId} repository={attachmentRepository} onReady={onAttachmentReady} />
         : <img {...props} />;
     },
-  }), [attachmentRepository, onAttachmentReady]);
+  }), [attachmentRepository, localReadOnly, onAttachmentReady]);
 
   return (
     <div className="desktop-markdown">

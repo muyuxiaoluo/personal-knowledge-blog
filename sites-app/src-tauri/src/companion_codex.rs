@@ -26,7 +26,7 @@ pub(crate) struct CodexClient {
     sequence: u64,
 }
 
-pub(crate) fn executable() -> Option<PathBuf> {
+async fn executable() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("WORKBENCH_CODEX_CLI")
         .map(PathBuf::from)
         .filter(|p| p.is_file())
@@ -39,38 +39,56 @@ pub(crate) fn executable() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    if cfg!(windows) {
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            // Store applications do not necessarily add their CLI to the GUI's PATH.
-            // Ask Windows for the registered package instead of requiring directory ACL access.
-            if let Ok(output) = std::process::Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Get-AppxPackage -Name OpenAI.Codex | Select-Object -ExpandProperty InstallLocation"])
-                .creation_flags(0x08000000).output() {
-                for location in String::from_utf8_lossy(&output.stdout).lines() {
-                    let path=PathBuf::from(location.trim()).join("app/resources/codex.exe");
-                    if path.is_file(){return Some(path);}
-                }
+    #[cfg(windows)]
+    return tauri::async_runtime::spawn_blocking(cached_appx_executable)
+        .await
+        .ok()
+        .flatten();
+    #[cfg(not(windows))]
+    None
+}
+
+#[cfg(windows)]
+fn cached_appx_executable() -> Option<PathBuf> {
+    use std::{sync::Mutex, time::Instant};
+    static CACHE: Mutex<Option<(Instant, Option<PathBuf>)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().ok()?;
+    if let Some((checked, path)) = cache.as_ref() {
+        match path {
+            Some(path) if path.is_file() => return Some(path.clone()),
+            None if checked.elapsed() < Duration::from_secs(60) => return None,
+            _ => {}
+        }
+    }
+    let path = probe_appx_executable();
+    *cache = Some((Instant::now(), path.clone()));
+    path
+}
+
+#[cfg(windows)]
+fn probe_appx_executable() -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    // Store applications do not necessarily add their CLI to the GUI's PATH.
+    if let Ok(output) = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Get-AppxPackage -Name OpenAI.Codex | Select-Object -ExpandProperty InstallLocation"])
+        .creation_flags(0x08000000)
+        .output()
+    {
+        for location in String::from_utf8_lossy(&output.stdout).lines() {
+            let path = PathBuf::from(location.trim()).join("app/resources/codex.exe");
+            if path.is_file() {
+                return Some(path);
             }
         }
-        let root = PathBuf::from(std::env::var_os("ProgramFiles")?).join("WindowsApps");
-        let mut candidates: Vec<_> = std::fs::read_dir(root)
-            .ok()?
-            .flatten()
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("OpenAI.Codex_")
-            })
-            .map(|entry| entry.path().join("app/resources/codex.exe"))
-            .filter(|p| p.is_file())
-            .collect();
-        candidates.sort();
-        return candidates.pop();
     }
-    None
+    let root = PathBuf::from(std::env::var_os("ProgramFiles")?).join("WindowsApps");
+    std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("OpenAI.Codex_"))
+        .map(|entry| entry.path().join("app/resources/codex.exe"))
+        .filter(|path| path.is_file())
+        .max()
 }
 
 impl CodexClient {
@@ -125,7 +143,7 @@ impl CodexClient {
         directory: Option<&std::path::Path>,
         overrides: &[String],
     ) -> Result<Self, String> {
-        let path = executable().ok_or("未找到 Codex。请先安装或启动 Codex 桌面版。")?;
+        let path = executable().await.ok_or("未找到 Codex。请先安装或启动 Codex 桌面版。")?;
         let mut command = Command::new(path);
         if let Some(directory) = directory {
             command.current_dir(directory);

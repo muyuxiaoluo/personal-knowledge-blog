@@ -7,6 +7,8 @@ export type ProjectCategory = LifeDomain;
 export type ProjectType = "main" | "side" | "experiment";
 
 export type ProjectPlanningMode = "direct" | "staged" | "adaptive";
+export type ProjectWorkspaceKind = "goal" | "maintenance";
+export type ProjectRunbookItem = { id: string; label: string; command: string; note?: string; privateOnly?: boolean };
 export type ProjectDateKind = "deadline" | "target";
 
 export type MilestoneStatus = "current" | "planned" | "completed" | "superseded";
@@ -44,6 +46,11 @@ export type Project = {
   motivation: string;
   projectType: ProjectType;
   planningMode: ProjectPlanningMode;
+  workspaceKind?: ProjectWorkspaceKind;
+  checkpoint?: string;
+  runbook?: ProjectRunbookItem[];
+  mountedDocs?: string[];
+  lastCheckedAt?: string | null;
   parentProjectId: string | null;
   supportsMilestoneId: string | null;
   status: ProjectStatus;
@@ -135,6 +142,7 @@ export type ProjectAccumulation = {
 };
 
 export type ProjectSummary = Project & {
+  lastProgressAt: string;
   currentMilestone: Milestone | null;
   nextTask: ProjectTask | null;
   openTaskCount: number;

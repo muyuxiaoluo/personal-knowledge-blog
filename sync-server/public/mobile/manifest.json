@@ -1,0 +1,18 @@
+{
+  "id": "/mobile/",
+  "name": "浅羽轻助手",
+  "short_name": "浅羽",
+  "start_url": "/mobile/",
+  "scope": "/mobile/",
+  "display": "standalone",
+  "theme_color": "#f8f6f2",
+  "background_color": "#f8f6f2",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='112' fill='%23f8f6f2'/%3E%3Cpath d='M110 392c63-83 172-57 230-171 19-37 22-85 14-115-102 27-147 58-160 137-4 24-20 38-39 50l53-6-98 105z' fill='%234b7bec'/%3E%3Ccircle cx='359' cy='348' r='27' fill='%23d99b43'/%3E%3C/svg%3E",
+      "type": "image/svg+xml",
+      "sizes": "192x192 512x512 any",
+      "purpose": "any"
+    }
+  ]
+}

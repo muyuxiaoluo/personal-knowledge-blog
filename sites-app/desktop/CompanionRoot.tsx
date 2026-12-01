@@ -1,6 +1,5 @@
 import "./companion-entry.css";
-import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AsabaCharacter } from "./AsabaCharacter";
@@ -9,13 +8,15 @@ import { companionApi, type AsabaStage } from "./companionApi";
 import { Button } from "./DesktopControls";
 import { useAsabaInteraction } from "./useAsabaInteraction";
 import { useAsabaPersonality } from "./useAsabaPersonality";
-import { AsabaActionCardView } from "./v2/AsabaActionCardView";
 import { useAsabaAgent } from "./v2/useAsabaAgent";
-
-const AiMarkdown = lazy(async () => ({ default: (await import("./AiMarkdown")).AiMarkdown }));
+import { CompanionFocusBadge } from "./companion/CompanionFocusBar";
+import { CompanionQuickHub } from "./companion/CompanionQuickHub";
+import { useCompanionHub } from "./companion/useCompanionHub";
+import { useCompanionHeartbeat } from "./companion/useCompanionHeartbeat";
 
 const initialStage: AsabaStage = {
   expanded: false,
+  sleeping: true,
   walking: false,
   direction: 1,
   mood: "idle",
@@ -25,64 +26,43 @@ const initialStage: AsabaStage = {
 export default function CompanionRoot() {
   const [stage, setStage] = useState<AsabaStage>(initialStage);
   const { expanded, layout } = stage;
-  const [input, setInput] = useState("");
   const [listening, setListening] = useState(false);
-  const [dictationPreview, setDictationPreview] = useState("");
   const [notice, setNotice] = useState("");
+  const hub = useCompanionHub(expanded, setNotice);
 
-  const dictationId = useRef("");
   const bubbleRef = useRef<HTMLElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
   const press = useRef<{ x: number; y: number } | null>(null);
   const dragged = useRef(false);
   const petActivation = useRef(new AsabaPetActivation());
-  const voiceToggleRef = useRef<() => void>(() => {});
 
-  const interaction = useAsabaInteraction();
+  const wakeMotion = useRef<(() => void) | null>(null);
+  const interaction = useAsabaInteraction(() => wakeMotion.current?.());
   const agent = useAsabaAgent({
     onNotice: (message) => setNotice(message),
   });
 
   const busy = agent.busy || listening;
+  const heartbeat = useCompanionHeartbeat(expanded || busy || stage.sleeping);
   const personality = useAsabaPersonality({
     mood: stage.mood,
     reaction: interaction.reaction,
     enabled: true,
     smalltalk: true,
-    quiet: expanded || busy,
+    quiet: expanded || busy || stage.sleeping,
   });
-  const speechActive = Boolean(personality.moment?.text && !expanded && !busy);
+  const speechInteractive = Boolean(heartbeat.item);
+  const speechActive = speechInteractive || Boolean(personality.moment?.text && !expanded && !busy);
+  const speechPosition = { left: layout.bubbleX, top: layout.bubbleY, "--asaba-tail-y": `${layout.tailY}px` } as CSSProperties;
 
   useEffect(() => {
-    const subscriptions = [
-      listen<AsabaStage>("asaba-stage", ({ payload }) => setStage(payload)),
-      listen("asaba-voice-shortcut", () => voiceToggleRef.current()),
-      listen<{ id: string; text?: string; warning?: string }>("asaba-dictation-text", ({ payload }) => {
-        if (payload.id !== dictationId.current) return;
-        if (payload.text !== undefined) setDictationPreview(payload.text);
-        if (payload.warning) setNotice(payload.warning);
-      }),
-    ];
-    void Promise.all(subscriptions).then(() => companionApi.stage()).catch(() => {});
-    return () => {
-      for (const subscription of subscriptions) void subscription.then((stop) => stop());
-      void companionApi.dictation("stop");
-    };
+    const subscription = listen<AsabaStage>("asaba-stage", ({ payload }) => setStage(payload));
+    void subscription.then(() => companionApi.stage()).catch(() => {});
+    return () => { void subscription.then((stop) => stop()).catch(() => {}); };
   }, []);
 
   useEffect(() => {
-    void companionApi.stage({ speech: speechActive }).catch(() => {});
-  }, [speechActive]);
-
-  useEffect(() => {
-    void companionApi.stage({ busy }).catch(() => {});
-  }, [busy]);
-
-  useEffect(() => {
-    if (expanded) {
-      window.setTimeout(() => inputRef.current?.focus(), 60);
-    }
-  }, [expanded]);
+    void companionApi.stage({ busy, speech: speechActive, speechInteractive }).catch(() => {});
+  }, [busy, speechActive, speechInteractive]);
 
   useEffect(() => {
     const node = bubbleRef.current;
@@ -116,64 +96,10 @@ export default function CompanionRoot() {
     return () => window.clearTimeout(timer);
   }, [notice]);
 
-  async function toggleVoice() {
-    if (listening) {
-      setListening(false);
-      await companionApi.dictation("stop").catch(() => {});
-      return;
-    }
-    if (!expanded) {
-      await companionApi.window(true).catch(() => {});
-    }
-    setListening(true);
-    setDictationPreview("");
-    dictationId.current = crypto.randomUUID();
-    try {
-      const text = (await companionApi.dictation("listen", dictationId.current)).trim();
-      setDictationPreview("");
-      if (text) {
-        setInput((current) => [current.trim(), text].filter(Boolean).join(" "));
-      } else {
-        setNotice("没听清，可以再说一次。");
-      }
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : "语音输入暂不可用");
-    } finally {
-      setListening(false);
-    }
-  }
-  voiceToggleRef.current = () => void toggleVoice();
-
-  async function handleSend() {
-    const text = input.trim();
-    if (!text || agent.busy) return;
-    setInput("");
-    setNotice("");
-    const ok = await agent.send(text);
-    if (!ok) setInput(text);
-  }
-
-  function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
-    if (event.key === "Enter" && !event.shiftKey) {
-      event.preventDefault();
-      void handleSend();
-    }
-  }
-
-  async function openWorkbench() {
-    try {
-      await invoke("show_main_window");
-      await companionApi.window(false);
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : "无法打开主台");
-    }
-  }
-
   function closeBubble() {
     return companionApi.window(false).catch(() => {});
   }
 
-  const latestRun = agent.runs[agent.runs.length - 1] ?? null;
   const interactiveState = personality.moment?.mood
     || (interaction.reaction === "pat" ? "patted"
       : interaction.reaction === "greet" ? "greeting"
@@ -196,11 +122,6 @@ export default function CompanionRoot() {
     sleepy: "☾",
     spin: "♪",
   }[petState] || "";
-
-  const statusLine = listening
-    ? "我在听…"
-    : agent.statusText
-      || (agent.workerTicker?.state === "running" ? agent.workerTicker.summary : "随时待命");
 
   return (
     <main
@@ -265,7 +186,7 @@ export default function CompanionRoot() {
         }}
       >
         <span className="asaba-follow" ref={interaction.follow} aria-hidden="true">
-          <AsabaCharacter state={petState} animate pointer={interaction.point} />
+          <AsabaCharacter state={petState} animate paused={stage.sleeping} pointer={interaction.point} wakeMotion={wakeMotion} />
         </span>
         {interaction.reaction === "pat" && (
           <span className="asaba-affection" aria-hidden="true"><i>♡</i><i>♡</i><i>✧</i></span>
@@ -276,137 +197,36 @@ export default function CompanionRoot() {
           </span>
         )}
         {expression && <span className="asaba-emotion" aria-hidden="true">{expression}</span>}
-        {!expanded && (
-          <span
-            className={`asaba-pet-status-dot${agent.busy || agent.workerTicker?.state === "running" ? " is-active" : ""}`}
-            aria-hidden="true"
-          />
-        )}
+        {!expanded && hub.activeFocus && <CompanionFocusBadge focus={hub.activeFocus} />}
       </Button>
 
-      {/* Ambient Gentle Smalltalk Bubble */}
-      {speechActive && stage.speech && (
+      {heartbeat.item && stage.speechInteractive && (
+        <div className="asaba-smalltalk asaba-heartbeat-bubble"
+          data-side={layout.bubbleLeft ? "left" : "right"} data-fading={heartbeat.fading} style={speechPosition}
+          onPointerEnter={heartbeat.pause} onPointerLeave={heartbeat.resume}
+          onFocus={heartbeat.pause}
+          onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) heartbeat.resume(); }}>
+          <Button size="small" variant="ghost" wrap className="asaba-heartbeat-open"
+            onClick={() => void heartbeat.open().catch(() => {})}>{heartbeat.item.bubbleText}</Button>
+          <Button size="small" variant="ghost" iconOnly className="asaba-heartbeat-close"
+            aria-label="收起心跳气泡" onClick={heartbeat.dismiss}>×</Button>
+        </div>
+      )}
+
+      {speechActive && stage.speech && !speechInteractive && !stage.speechInteractive && (
         <div
           className="asaba-smalltalk"
           data-side={layout.bubbleLeft ? "left" : "right"}
           data-accent={personality.moment?.accent}
-          style={{ left: layout.bubbleX, top: layout.bubbleY, "--asaba-tail-y": `${layout.tailY}px` } as CSSProperties}
+          style={speechPosition}
         >
           <span aria-hidden="true">{personality.moment?.symbol}</span>
           <p>{personality.moment?.text}</p>
         </div>
       )}
 
-      {/* Single Clean Style-A Spotlight Bubble */}
-      <aside
-        hidden={!expanded}
-        ref={bubbleRef}
-        className="asaba-bubble asaba-spotlight"
-        data-side={layout.bubbleLeft ? "left" : "right"}
-        style={{
-          left: layout.bubbleX,
-          top: layout.bubbleY,
-          "--asaba-tail-y": `${layout.tailY}px`,
-          "--asaba-cap": `${Math.max(240, window.screen.availHeight - 28)}px`,
-        } as CSSProperties}
-        aria-label="浅羽轻指令栏"
-      >
-        <header className="asaba-heading">
-          <span className="asaba-feather" aria-hidden="true">✦</span>
-          <div>
-            <strong>浅羽</strong>
-            <small>{statusLine}</small>
-          </div>
-          <Button variant="ghost" size="small" onClick={() => void openWorkbench()}>
-            大屏 ↗
-          </Button>
-          <Button variant="ghost" size="small" iconOnly aria-label="收起气泡" onClick={() => void closeBubble()}>
-            ×
-          </Button>
-        </header>
-
-        <section className="asaba-body">
-          {latestRun ? (
-            <div className="asaba-spotlight-thread">
-              <div className="asaba-spotlight-user">{latestRun.input}</div>
-              {agent.busy && agent.toolActivities.length > 0 && (
-                <div className="asaba-spotlight-tools">
-                  {agent.toolActivities.map((item, idx) => (
-                    <span key={`${item.tool}-${idx}`} className={item.done ? "is-done" : ""}>
-                      {item.done ? "✓" : "◌"} {item.label}
-                    </span>
-                  ))}
-                </div>
-              )}
-              {(latestRun.assistantText || agent.busy || latestRun.error) && (
-                <div className="asaba-spotlight-reply">
-                  {latestRun.assistantText ? (
-                    <Suspense fallback={<p>{latestRun.assistantText}</p>}>
-                      <AiMarkdown>{latestRun.assistantText}</AiMarkdown>
-                    </Suspense>
-                  ) : (
-                    <p className="asaba-muted">{agent.statusText || "正在思考与筛选…"}</p>
-                  )}
-                  {latestRun.error && <p className="asaba-err">{latestRun.error}</p>}
-                </div>
-              )}
-              {latestRun.cards.map((card) => {
-                const key = card.type === "worker_result" ? card.jobId : card.id;
-                return (
-                  <AsabaActionCardView
-                    key={key}
-                    card={card}
-                    compact
-                    confirming={agent.confirmingId === key}
-                    onConfirm={agent.confirmCard}
-                    onOpenProjects={() => void openWorkbench()}
-                  />
-                );
-              })}
-            </div>
-          ) : (
-            <p className="asaba-spotlight-hint">
-              丢一句想法给我，我来结合你的档案查资料、做筛选或安排进项目；复杂长报告点右上角「大屏 ↗」。
-            </p>
-          )}
-
-          {(notice || agent.error || dictationPreview) && (
-            <p className="asaba-spotlight-notice" role="status">
-              {dictationPreview ? `听写：${dictationPreview}` : notice || agent.error}
-            </p>
-          )}
-        </section>
-
-        <footer className="asaba-spotlight-input">
-          <input
-            ref={inputRef}
-            value={input}
-            disabled={agent.busy}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder="对浅羽说一句话…"
-          />
-          <Button
-            size="small"
-            variant={listening ? "primary" : "ghost"}
-            iconOnly
-            aria-label={listening ? "停止语音" : "语音输入"}
-            disabled={agent.busy}
-            onClick={() => void toggleVoice()}
-          >
-            {listening ? "■" : "🎙"}
-          </Button>
-          {agent.busy ? (
-            <Button size="small" variant="secondary" onClick={() => void agent.cancel()}>
-              停
-            </Button>
-          ) : (
-            <Button size="small" variant="primary" disabled={!input.trim()} onClick={() => void handleSend()}>
-              发
-            </Button>
-          )}
-        </footer>
-      </aside>
+      <CompanionQuickHub expanded={expanded} layout={layout} panelRef={bubbleRef} agent={agent} hub={hub}
+        listening={listening} onListening={setListening} notice={notice} onNotice={setNotice} onClose={() => void closeBubble()} />
     </main>
   );
 }

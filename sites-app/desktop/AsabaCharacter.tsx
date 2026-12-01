@@ -8,7 +8,11 @@ import type { MotionStats } from "./asaba-motion-clock";
 const pages = import.meta.glob<string>(["./asaba-motion/*.webp", "!./asaba-motion/spin-*.webp"], { eager: true, query: "?url", import: "default" });
 type Probe = MotionStats & { clip: string; pages: number; error: string };
 
-export function AsabaCharacter({ state, animate, pointer }: { state: string; animate: boolean; pointer: RefObject<{ x: number; y: number }> }) {
+export function AsabaCharacter({ state, animate, paused, pointer, wakeMotion }: {
+  state: string; animate: boolean; paused: boolean;
+  pointer: RefObject<{ x: number; y: number }>;
+  wakeMotion: RefObject<(() => void) | null>;
+}) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const renderer = useRef<AsabaMotionRenderer | null>(null);
   const target = useRef(pointer); target.current = pointer;
@@ -28,8 +32,15 @@ export function AsabaCharacter({ state, animate, pointer }: { state: string; ani
         ready: setReady, stats: setStats,
       });
     } catch (error) { setFailure(String(error)); console.warn("浅羽使用静态站姿", error); }
-    return () => { media.removeEventListener("change", change); renderer.current?.dispose(); renderer.current = null; };
-  }, []);
+    wakeMotion.current = () => renderer.current?.wake();
+    return () => {
+      media.removeEventListener("change", change);
+      wakeMotion.current = null;
+      renderer.current?.dispose();
+      renderer.current = null;
+    };
+  }, [wakeMotion]);
+  useEffect(() => { renderer.current?.setPaused(paused); }, [paused]);
   useEffect(() => { renderer.current?.setState(state); }, [state]);
   useEffect(() => { renderer.current?.setEnabled(animate && !reduced); }, [animate, reduced]);
   useEffect(() => { renderer.current?.setProbe(probing); }, [probing]);

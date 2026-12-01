@@ -51,7 +51,7 @@ export function CompanionBridge({ projects, tasks, articles, dashboardRepository
     };
     publish.current = send;
     void send().catch(error => latest.current.onError(String(error)));
-    const timer = window.setInterval(() => { void send().catch(() => {}); }, 60_000);
+    const timer = window.setInterval(() => { if (!document.hidden) void send().catch(() => {}); }, 60_000);
     const subscription = listen<CompanionAction>("companion-action", async ({ payload }) => {
       if (!active) return;
       try { await latest.current.onAction(payload); await emitTo("companion", "companion-action-result", payload.kind === "prepare_note" ? "已从笔记带入委托说明，请确认内容。" : payload.kind === "capture" ? "已打开收集箱，确认保存后写入。" : payload.kind === "start_task" ? "已经开始记录这项行动的投入。" : "已打开工作台，请查看操作结果。"); }
@@ -115,7 +115,14 @@ export function CompanionBridge({ projects, tasks, articles, dashboardRepository
       }
     });
     if (!opened.current) { opened.current = true; void companionApi.window(false).catch(error => latest.current.onError(String(error))); }
-    return () => { active = false; publish.current = null; window.clearInterval(timer); for (const subscription of [capture, refreshRequested, plan, savePlan, openPlan, adjustment, careerReview]) void subscription.then(stop => stop()); void subscription.then(stop => stop()); };
+    return () => {
+      active = false;
+      publish.current = null;
+      window.clearInterval(timer);
+      for (const pending of [subscription, capture, refreshRequested, plan, savePlan, openPlan, adjustment, careerReview]) {
+        void pending.then(stop => stop());
+      }
+    };
   }, [dashboardRepository]);
   useEffect(() => {
     if (!isTauri()) return;

@@ -41,12 +41,14 @@ hex = "0.4"
 hmac = "0.12"
 md-5 = "0.10"
 sha1 = "0.10"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "stream", "cookies"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "stream", "cookies", "gzip"] }
 sha2 = "0.10"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+dom_query = "0.28"
 tokio-util = { version = "0.7", features = ["io"] }
 url = "2"
 quick-xml = "0.38"
+pdf-extract = "0.12.1"
 zip = { version = "4.6", default-features = false, features = ["deflate"] }
 uuid = { version = "1", features = ["v4"] }
 tauri-plugin-process = "2.3.1"
@@ -55,7 +57,7 @@ tauri-plugin-opener = "2"
 tauri-plugin-notification = "2.4.0"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61.3", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Graphics_Capture", "Graphics_DirectX_Direct3D11", "Win32_Media_Speech", "Win32_System_Com", "Win32_Graphics_Dwm", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture"] }
+windows = { version = "0.61.3", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Graphics_Capture", "Graphics_DirectX_Direct3D11", "Win32_Media_Speech", "Win32_System_Com", "Win32_Graphics_Dwm", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture", "Data_Pdf", "Media_Ocr", "Graphics_Imaging", "Storage", "Storage_Streams"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_Registry", "Win32_Security", "Win32_System_EventLog"] }
 
 # Keep frontend hot reload and useful Rust backtraces without large native caches.

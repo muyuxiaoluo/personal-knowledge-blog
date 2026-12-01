@@ -1,0 +1,101 @@
+.companion-focus-bar,
+.companion-activity-row,
+.companion-reply-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.companion-focus-bar {
+  flex: none;
+  position: relative;
+  z-index: 2;
+  align-items: flex-start;
+}
+
+.companion-focus-label,
+.companion-activity-row > span,
+.companion-focus-select .ui-select-trigger > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.companion-focus-bar > time,
+.companion-focus-label {
+  align-self: center;
+}
+
+.companion-focus-bar > time,
+.companion-focus-badge {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.companion-focus-select .ui-select-trigger {
+  min-height: 29px;
+  gap: 6px;
+  padding-inline: 8px;
+}
+
+/* Keep the options inside the measured click-through area of the pet card. */
+.companion-focus-select {
+  position: relative;
+}
+
+.companion-focus-select .ui-select-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 10;
+  max-height: 117px;
+  padding: 3px;
+  box-shadow: 0 8px 20px rgba(44, 51, 64, 0.12);
+}
+
+.companion-focus-select .ui-select-menu > button {
+  min-height: 27px;
+  padding: 4px 6px;
+  font-size: 12px;
+}
+
+.companion-focus-badge {
+  position: absolute;
+  z-index: 2;
+  left: 50%;
+  bottom: 4px;
+  transform: translateX(-50%);
+  padding: 1px 7px;
+  border: 1px solid #eacf9c;
+  border-radius: 999px;
+  background: #fff1d9;
+  color: #76531e;
+  font-size: 11px;
+  line-height: 1.45;
+  pointer-events: none;
+}
+
+.companion-activity {
+  padding-top: 5px;
+  border-top: 1px solid var(--asaba-rim);
+}
+
+.companion-activity-row {
+  font-size: 12px;
+}
+
+.companion-quick-tasks {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.companion-reply-actions {
+  justify-content: flex-end;
+}

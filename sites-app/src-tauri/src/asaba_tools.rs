@@ -1,4 +1,8 @@
-use crate::{asaba_profile, asaba_web_search, companion_codex::clip, companion_worker};
+use crate::{
+    asaba_note_taxonomy::{normalize_tags, NoteCategory, NoteTaxonomy},
+    asaba_image_search::{self, SearchImages, VisualItem},
+    asaba_profile, asaba_web_search, companion_codex::clip, companion_worker,
+};
 use chrono::{Days, Local, TimeZone};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -6,13 +10,24 @@ use sqlx::{pool::PoolConnection, Row, Sqlite, SqliteConnection};
 #[cfg(test)]
 use sqlx::{sqlite::SqliteConnectOptions, Connection};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    fs::{self, File, Metadata},
+    collections::{BTreeMap, HashSet},
+    fs::File,
     io::{Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 use tauri::Manager;
 use uuid::Uuid;
+
+mod document_extract;
+mod document_vision;
+pub(crate) mod folder_explore;
+pub(crate) mod project_docs;
+mod project_workspaces;
+use project_workspaces::{project_proposal, query_projects, PROJECT_PROPOSAL_DESCRIPTION};
+#[cfg(test)]
+pub(super) use project_workspaces::revision as project_revision_from;
+#[cfg(all(test, windows))]
+use folder_explore::is_cloud_reparse_tag;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -20,6 +35,14 @@ pub(crate) enum PersistedRef {
     Project { id: String },
     Task { id: String },
     Note { id: String },
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WorkspaceKind {
+    #[default]
+    Goal,
+    Maintenance,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -34,13 +57,38 @@ pub(crate) enum ProjectChange {
         project_title: String,
         outcome: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_kind: Option<WorkspaceKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         action_title: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         milestones: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bound_folder: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bound_folders: Vec<String>,
+    },
+    UpdateProject {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_kind: Option<WorkspaceKind>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        add_milestones: Vec<String>,
     },
     AddAction {
         project_id: String,
         action_title: String,
+    },
+    UpdateCheckpoint {
+        project_id: String,
+        checkpoint: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_title: Option<String>,
+        #[serde(default)]
+        mark_checked: bool,
     },
 }
 
@@ -59,6 +107,21 @@ pub(crate) enum ActionPlan {
         title: String,
         markdown: String,
         sources: Vec<String>,
+        #[serde(flatten)]
+        taxonomy: NoteTaxonomy,
+    },
+    UpdateProfile {
+        markdown: String,
+        summary: String,
+    },
+    McpToolCall {
+        server_id: String,
+        server_name: String,
+        tool_name: String,
+        display_name: String,
+        arguments: Value,
+        destructive: bool,
+        binding_revision: String,
     },
     Worker {
         title: String,
@@ -87,7 +150,30 @@ pub(crate) enum ActionCard {
         id: String,
         title: String,
         markdown: String,
+        #[serde(flatten)]
+        taxonomy: NoteTaxonomy,
         confirmed: bool,
+    },
+    ProfileProposal {
+        id: String,
+        summary: String,
+        markdown: String,
+        confirmed: bool,
+    },
+    McpToolCall {
+        id: String,
+        server_id: String,
+        server_name: String,
+        tool_name: String,
+        display_name: String,
+        summary: String,
+        arguments_preview: String,
+        destructive: bool,
+        confirmed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ok: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result_summary: Option<String>,
     },
     CuratedPicks {
         id: String,
@@ -96,6 +182,13 @@ pub(crate) enum ActionCard {
         #[serde(skip_serializing_if = "Option::is_none")]
         note_content_to_save: Option<String>,
         confirmed: bool,
+    },
+    VisualGallery {
+        id: String,
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+        items: Vec<VisualItem>,
     },
     WorkerDispatch {
         id: String,
@@ -118,7 +211,10 @@ impl ActionCard {
         match self {
             Self::ProjectProposal { id, .. }
             | Self::NoteProposal { id, .. }
+            | Self::ProfileProposal { id, .. }
+            | Self::McpToolCall { id, .. }
             | Self::CuratedPicks { id, .. }
+            | Self::VisualGallery { id, .. }
             | Self::WorkerDispatch { id, .. } => id,
             Self::WorkerResult { job_id, .. } => job_id,
         }
@@ -128,9 +224,11 @@ impl ActionCard {
         match self {
             Self::ProjectProposal { confirmed, .. }
             | Self::NoteProposal { confirmed, .. }
+            | Self::ProfileProposal { confirmed, .. }
+            | Self::McpToolCall { confirmed, .. }
             | Self::CuratedPicks { confirmed, .. }
             | Self::WorkerDispatch { confirmed, .. } => *confirmed,
-            Self::WorkerResult { .. } => false,
+            Self::WorkerResult { .. } | Self::VisualGallery { .. } => false,
         }
     }
 
@@ -156,17 +254,30 @@ impl ActionCard {
                 Self::NoteProposal {
                     title,
                     markdown,
+                    taxonomy,
                     confirmed,
                     ..
                 },
                 ActionPlan::SaveNote {
                     title: edited_title,
                     markdown: edited,
+                    taxonomy: edited_taxonomy,
                     ..
                 },
             ) => {
                 *title = edited_title.clone();
                 *markdown = edited.clone();
+                *taxonomy = edited_taxonomy.clone();
+                *confirmed = true;
+            }
+            (
+                Self::ProfileProposal { markdown, confirmed, .. },
+                ActionPlan::UpdateProfile { markdown: edited, .. },
+            ) => {
+                *markdown = edited.clone();
+                *confirmed = true;
+            }
+            (Self::McpToolCall { confirmed, .. }, ActionPlan::McpToolCall { .. }) => {
                 *confirmed = true;
             }
             (
@@ -207,6 +318,14 @@ impl ProjectChange {
                 ..
             } => (project_title, outcome),
             Self::AddAction { action_title, .. } => (action_title, "为已有项目新增行动"),
+            Self::UpdateProject { project_title, outcome, .. } => (
+                project_title.as_deref().unwrap_or("修改项目建议"),
+                outcome.as_deref().unwrap_or("更新已有项目"),
+            ),
+            Self::UpdateCheckpoint { checkpoint, mark_checked, .. } => (
+                if *mark_checked { "记录巡检结论" } else { "更新项目断点" },
+                checkpoint,
+            ),
         }
     }
 
@@ -215,20 +334,47 @@ impl ProjectChange {
             Self::NewProject {
                 project_title,
                 outcome,
+                workspace_kind,
                 action_title,
-                milestones,
+                mut milestones,
+                bound_folder,
+                bound_folders,
             } => {
+                if workspace_kind == Some(WorkspaceKind::Maintenance) {
+                    milestones.clear();
+                }
                 if milestones.len() > 8 {
                     return Err("最多可添加八个阶段。".into());
                 }
                 Self::NewProject {
                     project_title: checked(project_title, 160)?,
                     outcome: checked(outcome, 1200)?,
+                    workspace_kind,
                     action_title: action_title.map(|value| checked(value, 160)).transpose()?,
                     milestones: milestones
                         .into_iter()
                         .map(|value| checked(value, 160))
                         .collect::<Result<_, _>>()?,
+                    bound_folder,
+                    bound_folders,
+                }
+            }
+            Self::UpdateProject { project_id, project_title, outcome, workspace_kind, mut add_milestones } => {
+                if workspace_kind == Some(WorkspaceKind::Maintenance) {
+                    add_milestones.clear();
+                }
+                if add_milestones.len() > 8 {
+                    return Err("最多可添加八个阶段。".into());
+                }
+                if project_title.is_none() && outcome.is_none() && workspace_kind.is_none() && add_milestones.is_empty() {
+                    return Err("请至少填写名称、目标、形态或追加阶段中的一项。".into());
+                }
+                Self::UpdateProject {
+                    project_id: checked(project_id, 300)?,
+                    project_title: project_title.map(|value| checked(value, 160)).transpose()?,
+                    outcome: outcome.map(|value| checked(value, 1200)).transpose()?,
+                    workspace_kind,
+                    add_milestones: add_milestones.into_iter().map(|value| checked(value, 160)).collect::<Result<_, _>>()?,
                 }
             }
             Self::AddAction {
@@ -237,6 +383,12 @@ impl ProjectChange {
             } => Self::AddAction {
                 project_id: checked(project_id, 300)?,
                 action_title: checked(action_title, 160)?,
+            },
+            Self::UpdateCheckpoint { project_id, checkpoint, action_title, mark_checked } => Self::UpdateCheckpoint {
+                project_id: checked(project_id, 300)?,
+                checkpoint: checked(checkpoint, 400)?,
+                action_title: action_title.map(|value| checked(value, 160)).transpose()?,
+                mark_checked,
             },
         })
     }
@@ -257,14 +409,17 @@ impl ActionPlan {
             } => Some(PersistedRef::Task {
                 id: format!("task-asaba-{id}"),
             }),
+            Self::Project {
+                change: ProjectChange::UpdateCheckpoint { project_id, .. } | ProjectChange::UpdateProject { project_id, .. }, ..
+            } => Some(PersistedRef::Project { id: project_id.clone() }),
             Self::SaveNote { .. } => Some(PersistedRef::Note {
                 id: format!("notes/asaba-{id}"),
             }),
-            Self::Worker { .. } => None,
+            Self::Worker { .. } | Self::UpdateProfile { .. } | Self::McpToolCall { .. } => None,
         }
     }
 
-    fn card(&self) -> ActionCard {
+    pub(super) fn card(&self) -> ActionCard {
         let id = Uuid::new_v4().to_string();
         match self {
             Self::Project { change, .. } => {
@@ -278,12 +433,25 @@ impl ActionPlan {
                 }
             }
             Self::SaveNote {
-                title, markdown, ..
+                title, markdown, taxonomy, ..
             } => ActionCard::NoteProposal {
                 id,
                 title: title.clone(),
                 markdown: markdown.clone(),
+                taxonomy: taxonomy.clone(),
                 confirmed: false,
+            },
+            Self::UpdateProfile { markdown, summary } => ActionCard::ProfileProposal {
+                id,
+                summary: summary.clone(),
+                markdown: markdown.clone(),
+                confirmed: false,
+            },
+            Self::McpToolCall { server_id, server_name, tool_name, display_name, arguments, destructive, .. } => ActionCard::McpToolCall {
+                id, server_id: server_id.clone(), server_name: server_name.clone(), tool_name: tool_name.clone(),
+                display_name: display_name.clone(), summary: format!("执行「{display_name}」"),
+                arguments_preview: arguments.to_string(), destructive: *destructive, confirmed: false,
+                ok: None, result_summary: None,
             },
             Self::Worker {
                 title,
@@ -312,13 +480,21 @@ impl ActionPlan {
                 ..
             } => (
                 &mut draft["change"],
-                &["projectTitle", "outcome", "actionTitle", "milestones"][..],
+                &["projectTitle", "outcome", "workspaceKind", "actionTitle", "milestones"][..],
             ),
             Self::Project {
                 change: ProjectChange::AddAction { .. },
                 ..
             } => (&mut draft["change"], &["actionTitle"][..]),
-            Self::SaveNote { .. } => (&mut draft, &["title", "markdown"][..]),
+            Self::Project {
+                change: ProjectChange::UpdateCheckpoint { .. }, ..
+            } => (&mut draft["change"], &["checkpoint", "actionTitle"][..]),
+            Self::Project {
+                change: ProjectChange::UpdateProject { .. }, ..
+            } => (&mut draft["change"], &["projectTitle", "outcome"][..]),
+            Self::SaveNote { .. } => (&mut draft, &["title", "markdown", "category", "tags"][..]),
+            Self::UpdateProfile { .. } => (&mut draft, &["markdown"][..]),
+            Self::McpToolCall { .. } => return Err("外部工具的确认参数不可更改。".into()),
             Self::Worker { .. } => (&mut draft, &["taskBrief"][..]),
         };
         for (name, value) in edits {
@@ -331,14 +507,24 @@ impl ActionPlan {
     }
 
     pub(super) async fn revalidate(&self, app: &tauri::AppHandle) -> Result<(), String> {
+        if let Self::Project { change: ProjectChange::NewProject { bound_folder, bound_folders, .. }, .. } = self {
+            for folder in bound_folders.iter().chain(bound_folder.iter()) {
+                folder_explore::validate_workspace_root(folder)?;
+            }
+        }
         if let Self::Project {
-            change: ProjectChange::AddAction { project_id, .. },
-            expected_project_updated_at: Some(expected),
+            change,
+            expected_project_updated_at,
         } = self
         {
-            if project_revision(app, project_id).await? != *expected {
-                return Err("项目已变化，请重新生成建议。".into());
-            }
+            let actual = project_revision(app, change).await?;
+            validate_project_revision(actual.as_deref(), expected_project_updated_at.as_deref())?;
+        }
+        if let Self::SaveNote {
+            taxonomy: NoteTaxonomy { project_id: Some(id), .. }, ..
+        } = self {
+            let mut db = acquire(app).await?;
+            validate_note_project(&mut db, id).await?;
         }
         Ok(())
     }
@@ -356,11 +542,20 @@ impl ActionPlan {
                 title,
                 markdown,
                 sources,
-            } => Self::SaveNote {
-                title: checked(title, 160)?,
-                markdown: checked(markdown, 4000)?,
-                sources,
-            },
+                mut taxonomy,
+            } => {
+                taxonomy.tags = normalize_tags(taxonomy.tags, &[], 4);
+                taxonomy.project_id = taxonomy.project_id.map(|id| checked(id, 300)).transpose()?;
+                Self::SaveNote { title: checked(title, 160)?, markdown: checked(markdown, 4000)?, sources, taxonomy }
+            }
+            Self::UpdateProfile { markdown, summary } => {
+                asaba_profile::validate_profile_size(&markdown)?;
+                if markdown.trim().is_empty() {
+                    return Err("个人档案内容不能为空。".into());
+                }
+                Self::UpdateProfile { markdown, summary: checked(summary, 120)? }
+            }
+            plan @ Self::McpToolCall { .. } => plan,
             Self::Worker {
                 title,
                 repository,
@@ -386,6 +581,8 @@ pub(crate) struct Pick {
     #[serde(skip_serializing_if = "Option::is_none")]
     price_or_tag: Option<String>,
     url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) image_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -395,6 +592,8 @@ struct Picks {
     items: Vec<Pick>,
     note_content_to_save: Option<String>,
 }
+
+const PICK_TAG_MAX_CHARS: usize = 40;
 
 impl Picks {
     fn present(self, searched: &HashSet<String>) -> Result<ToolOutput, String> {
@@ -412,9 +611,10 @@ impl Picks {
                 reason: checked(pick.reason, 300)?,
                 price_or_tag: pick
                     .price_or_tag
-                    .map(|value| checked(value, 100))
+                    .map(|value| checked(value, PICK_TAG_MAX_CHARS))
                     .transpose()?,
                 url,
+                image_url: pick.image_url.and_then(|value| asaba_image_search::image_url(&value)),
             });
         }
         let note_content_to_save = self
@@ -432,6 +632,7 @@ impl Picks {
                 title: badge.clone(),
                 markdown: markdown.clone(),
                 sources: items.iter().map(|item| item.url.clone()).collect(),
+                taxonomy: NoteTaxonomy { category: Some(NoteCategory::Sources), ..Default::default() },
             });
         Ok(ToolOutput::card(
             ActionCard::CuratedPicks {
@@ -468,12 +669,55 @@ fn decode<T: DeserializeOwned>(value: Value) -> Result<T, String> {
     serde_json::from_value(value).map_err(|_| "工具参数的字段或类型不正确。".into())
 }
 
-fn checked(value: String, limit: usize) -> Result<String, String> {
+pub(super) fn checked(value: String, limit: usize) -> Result<String, String> {
     let value = value.trim();
     if value.is_empty() || value.chars().count() > limit {
         return Err(format!("文本应为 1 到 {limit} 个字符。"));
     }
     Ok(value.into())
+}
+
+#[cfg(test)]
+mod mounted_proposal_tests {
+    use super::*;
+    #[test]
+    fn mounted_binding_is_backend_supplied_and_cannot_be_forged_or_edited() {
+        let fixture = folder_explore::tests::Fixture::new();
+        let folder = folder_explore::display_path(&fixture.0);
+        let value = json!({"mode":"new_project","projectTitle":"目录立项","outcome":"明确目标","bindMountedFolder":true});
+        assert!(project_proposal(value.clone(), &[]).unwrap_err().contains("尚未挂载"));
+        let change = project_proposal(value.clone(), &[folder.clone()]).unwrap();
+        assert_eq!(serde_json::to_value(&change).unwrap()["boundFolder"], folder);
+        let mut forged = value; forged["boundFolder"] = json!(&folder);
+        assert!(project_proposal(forged, &[folder.clone()]).is_err());
+        let plan = ActionPlan::Project { change, expected_project_updated_at: None };
+        assert!(plan.edited(Some(json!({"boundFolder":"C:/other"}))).is_err());
+        assert_eq!(serde_json::to_value(plan.edited(Some(json!({"projectTitle":"微调"}))).unwrap()).unwrap()["change"]["boundFolder"], folder);
+        assert!(project_proposal(json!({"mode":"add_action","projectId":"p","actionTitle":"下一步","bindMountedFolder":true}),&[folder.clone()]).is_err());
+        assert!(project_proposal(json!({"mode":"new_project","projectTitle":"项目","outcome":"目标","bindMountedFolder":"true"}),&[folder.clone()]).is_err());
+        let old = project_proposal(json!({"mode":"new_project","projectTitle":"旧卡片","outcome":"无绑定"}), &[]).unwrap();
+        assert!(serde_json::to_value(old).unwrap().get("boundFolder").is_none());
+    }
+
+    #[test]
+    fn edits_workspace_kind_and_reads_historical_session_plans() {
+        let original = json!({"type":"project","change":{
+            "mode":"new_project","projectTitle":"历史项目","outcome":"完成实验","milestones":["第一阶段"]
+        },"expectedProjectUpdatedAt":null});
+        let old: ActionPlan = serde_json::from_value(original.clone()).unwrap();
+        let ActionPlan::Project { change: ProjectChange::NewProject { workspace_kind, .. }, .. } = &old else {
+            panic!("expected a new project");
+        };
+        assert_eq!(workspace_kind.unwrap_or_default(), WorkspaceKind::Goal);
+        assert_eq!(serde_json::to_value(&old).unwrap(), original);
+        let maintenance = old.edited(Some(json!({"workspaceKind":"maintenance"}))).unwrap();
+        let change = &serde_json::to_value(&maintenance).unwrap()["change"];
+        assert_eq!(change["workspaceKind"], "maintenance");
+        assert!(change.get("milestones").is_none());
+        let goal = maintenance.edited(Some(json!({"workspaceKind":"goal","milestones":["验证"]}))).unwrap();
+        assert_eq!(serde_json::to_value(goal).unwrap()["change"]["milestones"], json!(["验证"]));
+        assert!(old.edited(Some(json!({"workspaceKind":"other"}))).is_err());
+    }
 }
 
 #[derive(Deserialize)]
@@ -492,21 +736,44 @@ struct SearchInput {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct FolderInput {
-    project_id: String,
-    sub_path: Option<String>,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AttachmentInput {
     attachment_id: String,
 }
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct NoteInput {
     title: String,
     markdown: String,
+    category: Option<NoteCategory>,
+    #[serde(default)]
+    tags: Vec<String>,
+    project_id: Option<String>,
 }
+
+impl NoteInput {
+    fn plan(self) -> Result<ActionPlan, String> {
+        ActionPlan::SaveNote {
+            title: self.title, markdown: self.markdown, sources: Vec::new(),
+            taxonomy: NoteTaxonomy { category: self.category, tags: self.tags, project_id: self.project_id },
+        }.normalized()
+    }
+}
+
+pub(super) const PROFILE_UPDATE_TOOL: &str = "propose_profile_update";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileInput {
+    summary: String,
+    markdown: String,
+}
+
+pub(super) fn propose_profile_update(value: Value) -> Result<ToolOutput, String> {
+    let ProfileInput { summary, markdown } = decode(value)?;
+    let plan = ActionPlan::UpdateProfile { summary, markdown }.normalized()?;
+    Ok(ToolOutput::proposal(plan))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WorkerInput {
@@ -526,24 +793,40 @@ pub(super) fn tool_definitions() -> Vec<Value> {
     let string = json!({"type":"string"});
     vec![
         function("read_user_profile", "只读个人档案。", json!({}), &[]),
-        function("query_projects", "查询项目、阶段、下一步行动、近期日志、关联笔记数和绑定目录。可按项目 ID 或关键词缩小范围。", json!({"projectId":string,"query":string}), &[]),
-        function("inspect_project_folder", "只读浏览项目已绑定的目录，或读取目录内 UTF-8 文本、DOCX 的简短正文。subPath 是可选的相对路径。", json!({"projectId":string,"subPath":string}), &["projectId"]),
+        function(PROFILE_UPDATE_TOOL, "生成待用户确认的个人档案更新卡。markdown 必须是完整的 profile.md，包含应保留的现有内容，UTF-8 不超过 32 KiB。",
+            json!({"summary":{"type":"string","maxLength":120},"markdown":string}), &["summary","markdown"]),
+        function("query_projects", "无参返回活跃项目精简摘要。用 projectId 或 query 查看匹配项目详情、行动、进展和公开运维指令。", json!({"projectId":string,"query":string}), &[]),
+        function("list_folder_tree", "浏览授权目录树。多目录时省略 folder 可列出各目录的顶层结构，指定编号、唯一目录名或完整绑定路径可深入查看。", json!({"projectId":string,"folder":string,"subPath":string,"maxDepth":{"type":"integer","minimum":1,"maximum":4}}), &[]),
+        function("search_folder_content", "在授权目录中检索 UTF-8 文本及 DOCX、PDF、PPTX、XLSX 正文的关键词，忽略大小写；可按扩展名缩小范围。省略 folder 可跨多个已挂载目录检索。", json!({"query":{"type":"string","minLength":1,"maxLength":120},"projectId":string,"folder":string,"subPath":string,"fileExt":string}), &["query"]),
+        function("read_folder_file", "按行分页读取授权目录内的文本及 DOCX、PDF、PPTX、XLSX 正文，富文档支持最多 50 MiB。path 必须为相对路径，多目录时用 folder 指定目录，或在 path 前加目录名。", json!({"path":string,"projectId":string,"folder":string,"startLine":{"type":"integer","minimum":1},"maxLines":{"type":"integer","minimum":1,"maximum":260}}), &["path"]),
+        function("inspect_document_image", "使用视觉模型查看授权目录中 DOCX 的指定嵌入图片（用 imageIndex，从 1 开始）或 PDF 的指定页（用 page，从 1 开始），用于解读实验曲线、框图、公式或复杂扫描页。",
+            json!({"path":string,"question":{"type":"string","maxLength":300},"projectId":string,"folder":string,"imageIndex":{"type":"integer","minimum":1},"page":{"type":"integer","minimum":1}}), &["path","question"]),
         function("search_notes", "按关键词检索本地笔记与文章。", json!({"query":string}), &["query"]),
         function("read_window_timeline", "读取今日前台应用停留时长与近期窗口标题。窗口标题只能说明前台显示过什么，不能证明用户做过什么。", json!({}), &[]),
         function("search_project_history", "按关键词检索项目的历史决定、进展日志、已确认成果、观察记录和提案评估。可选 projectId。", json!({"query":string,"projectId":string}), &["query"]),
         function("read_finance_reminders", "读取本地订阅汇总、七天扣费提醒和待结清挂账。仅在用户询问这些财务事项时使用。金额单位为分。", json!({}), &[]),
         function("read_ambient_sensors", "只读天气、近七天睡眠步数、体感备注和餐食摘要、今日专注及 AI 资讯缓存。", json!({}), &[]),
-        function("web_search", "搜索公开网页。使用公开关键词，避免向搜索服务提交私人档案、笔记或文件内容。", json!({"query":string}), &["query"]),
+        function("web_search", "用公开关键词检索网页，返回可引用来源。", json!({"query":string}), &["query"]),
+        function("search_images", "用公开关键词只读检索参考图并显示对话图廊。请勿把用户私密资料传给图片源。",
+            json!({"query":{"type":"string","minLength":1,"maxLength":128},"caption":{"type":"string","maxLength":120},
+                "count":{"type":"integer","minimum":1,"maximum":4,"default":4}}), &["query"]),
         function("read_local_file", "读取本轮明确附带文件的正文。使用附件 ID。", json!({"attachmentId":string}), &["attachmentId"]),
-        function("save_note", "生成待用户确认的笔记保存卡。", json!({"title":string,"markdown":string}), &["title","markdown"]),
-        function("propose_project_change", "生成待确认建议。new_project 需要 projectTitle 和 outcome。add_action 需要 projectId 和 actionTitle。",
-            json!({"mode":{"type":"string","enum":["new_project","add_action"]},"projectTitle":string,"outcome":string,
-                "projectId":string,"actionTitle":string,"milestones":{"type":"array","maxItems":8,"items":string}}), &["mode"]),
+        function("save_note", "生成待用户确认的笔记保存卡，附上合适的大类与短标签。projectId 仅用已知的准确项目 ID。",
+            json!({"title":string,"markdown":string,"category":{"type":"string","enum":["knowledge","practice","reflection","sources"]},
+                "tags":{"type":"array","maxItems":4,"items":{"type":"string","maxLength":24}},"projectId":string}), &["title","markdown"]),
+        function("propose_project_change", PROJECT_PROPOSAL_DESCRIPTION,
+            json!({"mode":{"type":"string","enum":["new_project","add_action","update_checkpoint","update_project"]},"projectTitle":string,
+                "outcome":{"type":"string","description":"1–2 句人话（建议 30–80 字），只说交付结果或服务职责，省略每周工时、细目、历史进展和断点。"},
+                "workspaceKind":{"type":"string","enum":["goal","maintenance"],"description":"用于立项或修改已有项目。有明确交付物或阶段目标选 goal，持续运维选 maintenance 并省略 milestones。"},
+                "projectId":string,"actionTitle":{"type":"string","description":"一次可着手的具体一步，建议 15–90 分钟；跨周阶段放入 milestones。"},
+                "checkpoint":{"type":"string","maxLength":400,"description":"2–3 句白话（建议 40–120 字），只写上次停在哪、下次先做什么。省略提交哈希、公式推导、多支线排期和断点标题前缀。"},"markChecked":{"type":"boolean"},
+                "milestones":{"type":"array","maxItems":8,"items":string},"bindMountedFolder":{"type":"boolean","description":"仅 new_project 可用，true 时由后端填入当前会话已挂载目录并在确认立项后自动绑定。"}}), &["mode"]),
         function("dispatch_cli_worker", "生成待确认的 Codex 委托。提供用户本次明示的仓库路径或已有项目 ID。",
             json!({"title":string,"repository":string,"projectId":string,"taskBrief":string}), &["title","taskBrief"]),
-        function("present_curated_picks", "提炼至多三条精选，原样使用本轮 web_search 的真实链接。价格无证据时省略，存档文字可选。",
+        function("present_curated_picks", "呈现至多三条有来源的精选，存档文字可选。priceOrTag 上限 40 字符，促销备注写入 reason。",
             json!({"badge":string,"items":{"type":"array","minItems":1,"maxItems":3,"items":{"type":"object",
-                "properties":{"title":string,"reason":string,"priceOrTag":string,"url":string},
+                "properties":{"title":string,"reason":string,"priceOrTag":{"type":"string","maxLength":PICK_TAG_MAX_CHARS},"url":string,
+                    "imageUrl":{"type":"string","description":"可选，仅使用本轮 search_images 为同一来源返回的图片 URL。省略时自动尝试补图。"}},
                 "required":["title","reason","url"],"additionalProperties":false}},"noteContentToSave":string}), &["items"]),
     ]
 }
@@ -551,14 +834,19 @@ pub(super) fn tool_definitions() -> Vec<Value> {
 pub(super) fn activity(name: &str) -> &'static str {
     match name {
         "read_user_profile" => "读取个人档案",
+        PROFILE_UPDATE_TOOL => "准备个人档案更新",
         "query_projects" => "查询项目",
-        "inspect_project_folder" => "只读查看项目文件夹",
+        "list_folder_tree" => "浏览文件夹目录树",
+        "search_folder_content" => "检索文件夹内容",
+        "read_folder_file" => "读取文件夹文件",
+        "inspect_document_image" => "查看文档图片",
         "search_notes" => "检索本地笔记",
         "read_window_timeline" => "读取窗口时间轴",
         "search_project_history" => "检索项目历史",
         "read_finance_reminders" => "读取订阅与挂账提醒",
         "read_ambient_sensors" => "读取本地传感器",
         "web_search" => "检索公开资料",
+        "search_images" => "检索参考图",
         "read_local_file" => "读取附件",
         "save_note" => "准备笔记草稿",
         "propose_project_change" => "准备项目建议",
@@ -586,6 +874,9 @@ pub(super) struct Tools<'a> {
     pub(super) user_input: &'a str,
     pub(super) attachments: Attachments,
     pub(super) searched: HashSet<String>,
+    pub(super) searched_pages: Vec<(String, String)>,
+    pub(super) verified_images: Vec<VisualItem>,
+    pub(super) workspace_folders: Vec<String>,
 }
 
 impl Tools<'_> {
@@ -593,21 +884,42 @@ impl Tools<'_> {
         let value = match name {
             "read_user_profile" => {
                 let _: Empty = decode(value)?;
-                json!({"markdown":asaba_profile::profile(self.app).await?})
+                let (profile_md, memory) = futures_util::future::try_join(
+                    asaba_profile::profile(self.app),
+                    asaba_profile::memory_snapshot(self.app),
+                ).await?;
+                json!({
+                    "markdown": profile_md,
+                    "memoryMarkdown": memory.markdown,
+                    "memoryUpdatedAt": memory.updated_at,
+                })
             }
             "query_projects" => {
                 let bindings = companion_worker::bound_repositories(self.app)?;
                 let mut db = acquire(self.app).await?;
                 query_projects(&mut db, decode(value)?, &bindings).await?
             }
-            "inspect_project_folder" => {
-                let args: FolderInput = decode(value)?;
+            "list_folder_tree" | "search_folder_content" | "read_folder_file" => {
                 let bindings = companion_worker::bound_repositories(self.app)?;
+                let workspace = self.workspace_folders.clone();
+                let name = name.to_owned();
+                let cache = self.app.path().app_cache_dir().ok().map(|dir| dir.join("asaba-doc-cache"));
                 tauri::async_runtime::spawn_blocking(move || {
-                    inspect_project_folder(&bindings, args)
+                    folder_explore::execute(&name, &bindings, &workspace, value, cache.as_deref())
                 })
                 .await
                 .map_err(|_| "无法读取项目文件夹。")??
+            }
+            "inspect_document_image" => {
+                let bindings = companion_worker::bound_repositories(self.app)?;
+                let workspace = self.workspace_folders.clone();
+                let request = tauri::async_runtime::spawn_blocking(move || {
+                    document_vision::prepare(&bindings, &workspace, value)
+                }).await.map_err(|_| "无法提取文档图片。")??;
+                let key = tauri::async_runtime::spawn_blocking(crate::deepseek_api::deepseek_api_key)
+                    .await.map_err(|_| "无法读取视觉服务凭据。")?
+                    .map_err(|_| "查看文档图片需要配置 DeepSeek 官方 API Key。")?;
+                document_vision::inspect(self.client, &key, request).await?
             }
             "search_notes" => {
                 let args: SearchInput = decode(value)?;
@@ -646,7 +958,15 @@ impl Tools<'_> {
                 let sources = asaba_web_search::search(self.client, &key, &query, 8).await?;
                 self.searched
                     .extend(sources.iter().map(|source| source.url.clone()));
+                self.searched_pages = sources.iter().map(|source| (source.url.clone(), source.title.clone())).collect();
                 json!({"sources":sources})
+            }
+            "search_images" => {
+                let (query, caption, count) = decode::<SearchImages>(value)?.validated()?;
+                let items = asaba_image_search::search(self.app, self.client, &query, count, &self.searched_pages).await;
+                self.searched.extend(items.iter().map(|item| item.source_url.clone()));
+                self.verified_images.extend(items.iter().cloned());
+                return Ok(image_gallery(query, caption, items));
             }
             "read_local_file" => {
                 let args: AttachmentInput = decode(value)?;
@@ -654,23 +974,14 @@ impl Tools<'_> {
             }
             "save_note" => {
                 let args: NoteInput = decode(value)?;
-                return Ok(ToolOutput::proposal(
-                    ActionPlan::SaveNote {
-                        title: args.title,
-                        markdown: args.markdown,
-                        sources: vec![],
-                    }
-                    .normalized()?,
-                ));
+                let plan = args.plan()?;
+                plan.revalidate(self.app).await?;
+                return Ok(ToolOutput::proposal(plan));
             }
+            PROFILE_UPDATE_TOOL => return propose_profile_update(value),
             "propose_project_change" => {
-                let change = decode::<ProjectChange>(value)?.normalized()?;
-                let expected_project_updated_at =
-                    if let ProjectChange::AddAction { project_id, .. } = &change {
-                        Some(project_revision(self.app, project_id).await?)
-                    } else {
-                        None
-                    };
+                let change = project_proposal(value, &self.workspace_folders)?;
+                let expected_project_updated_at = project_revision(self.app, &change).await?;
                 return Ok(ToolOutput::proposal(ActionPlan::Project {
                     change,
                     expected_project_updated_at,
@@ -682,17 +993,13 @@ impl Tools<'_> {
                     .repository
                     .map(|path| checked(path, 2048))
                     .transpose()?;
-                if supplied
-                    .as_ref()
-                    .is_some_and(|path| !mentions_repository_path(self.user_input, path))
-                {
-                    return Err("请使用用户本轮明确指定的仓库目录，或已有项目的绑定目录。".into());
-                }
                 let project_id = args.project_id.map(|id| checked(id, 300)).transpose()?;
+                let explicitly_requested = supplied.as_ref().is_some_and(|path| mentions_repository_path(self.user_input, path));
                 let (repository, base) = companion_worker::agent_repository(
                     self.app,
                     project_id.as_deref(),
                     supplied.as_deref(),
+                    explicitly_requested,
                 )
                 .await?;
                 return Ok(ToolOutput::proposal(
@@ -706,11 +1013,39 @@ impl Tools<'_> {
                     .normalized()?,
                 ));
             }
-            "present_curated_picks" => return decode::<Picks>(value)?.present(&self.searched),
+            "present_curated_picks" => {
+                let mut output = decode::<Picks>(value)?.present(&self.searched)?;
+                if let Some((ActionCard::CuratedPicks { items, .. }, _)) = &mut output.card {
+                    enrich_picks(items, &self.verified_images).await;
+                }
+                return Ok(output);
+            }
             _ => return Err("未知工具。".into()),
         };
         Ok(ToolOutput { value, card: None })
     }
+}
+
+pub(super) fn image_gallery(query: String, caption: Option<String>, items: Vec<VisualItem>) -> ToolOutput {
+    let value = json!({"query":query,"items":items});
+    let card = (!items.is_empty()).then(|| (ActionCard::VisualGallery {
+        id: Uuid::new_v4().to_string(), query, caption, items,
+    }, None));
+    ToolOutput { value, card }
+}
+
+async fn enrich_picks(items: &mut [Pick], verified: &[VisualItem]) {
+    futures_util::future::join_all(items.iter_mut().map(|pick| async move {
+        let matching = verified.iter().filter(|image| image.source_url == pick.url);
+        let supplied = pick.image_url.take();
+        pick.image_url = matching.clone()
+            .find(|image| supplied.as_deref() == Some(&image.image_url))
+            .or_else(|| matching.clone().next())
+            .map(|image| image.image_url.clone());
+        if pick.image_url.is_none() {
+            pick.image_url = asaba_image_search::extract_og_image(&pick.url).await;
+        }
+    })).await;
 }
 
 async fn acquire(app: &tauri::AppHandle) -> Result<PoolConnection<Sqlite>, String> {
@@ -779,16 +1114,31 @@ async fn read_receipt_from(
         .transpose()
 }
 
-async fn project_revision(app: &tauri::AppHandle, id: &str) -> Result<String, String> {
+pub(super) async fn read_receipt_project_revision(app: &tauri::AppHandle, action_id: &str) -> Result<Option<String>, String> {
     let mut db = acquire(app).await?;
-    sqlx::query_scalar(
-        "SELECT updated_at FROM projects WHERE id=? AND status='active' AND is_draft=0",
-    )
-    .bind(id)
-    .fetch_optional(&mut *db)
-    .await
-    .map_err(db_error)?
-    .ok_or_else(|| "项目已不可用，请重新生成建议。".into())
+    sqlx::query_scalar("SELECT value FROM app_meta WHERE key=?")
+        .bind(format!("asaba_agent_project_revision:{action_id}"))
+        .fetch_optional(&mut *db)
+        .await
+        .map_err(db_error)
+}
+
+pub(super) async fn project_revision(app: &tauri::AppHandle, change: &ProjectChange) -> Result<Option<String>, String> {
+    if matches!(change, ProjectChange::NewProject { .. }) {
+        return Ok(None);
+    }
+    let mut db = acquire(app).await?;
+    project_workspaces::revision(&mut db, change).await
+}
+
+pub(super) fn validate_project_revision(actual: Option<&str>, expected: Option<&str>) -> Result<(), String> {
+    if actual == expected { Ok(()) } else { Err("项目已变化，请重新生成建议。".into()) }
+}
+
+async fn validate_note_project(db: &mut SqliteConnection, id: &str) -> Result<(), String> {
+    let found: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM projects WHERE id=? AND is_draft=0 AND status!='completed')")
+        .bind(id).fetch_one(db).await.map_err(db_error)?;
+    found.then_some(()).ok_or_else(|| "笔记关联项目不可用，请重新选择。".into())
 }
 
 fn like(query: &str) -> String {
@@ -805,96 +1155,12 @@ fn parse_json(text: String) -> Value {
     serde_json::from_str(&text).unwrap_or(Value::Null)
 }
 
-async fn project_rows(
-    db: &mut SqliteConnection,
-    sql: &str,
-    id: &str,
-) -> Result<Vec<Value>, String> {
-    let rows: Vec<String> = sqlx::query_scalar(sql)
-        .bind(id)
-        .fetch_all(db)
-        .await
-        .map_err(db_error)?;
-    Ok(rows.into_iter().map(parse_json).collect())
-}
-
 async fn articles_have_column(db: &mut SqliteConnection, name: &str) -> Result<bool, String> {
     sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pragma_table_info('articles') WHERE name=?)")
         .bind(name)
         .fetch_one(db)
         .await
         .map_err(db_error)
-}
-
-async fn query_projects(
-    db: &mut SqliteConnection,
-    args: ProjectsInput,
-    bindings: &HashMap<String, String>,
-) -> Result<Value, String> {
-    let id = args
-        .project_id
-        .map(|value| checked(value, 300))
-        .transpose()?;
-    let query = args
-        .query
-        .map(|value| checked(value, 128))
-        .transpose()?
-        .map(|value| like(&value));
-    let rows = sqlx::query(
-        "SELECT id,title,outcome,status,planning_mode,updated_at FROM projects
-        WHERE is_draft=0 AND (?1 IS NULL OR id=?1) AND (status='active' OR ?1 IS NOT NULL OR ?2 IS NOT NULL)
-          AND (?2 IS NULL OR title LIKE ?2 ESCAPE '\\' OR outcome LIKE ?2 ESCAPE '\\')
-        ORDER BY updated_at DESC,id LIMIT 8",
-    )
-    .bind(&id)
-    .bind(&query)
-    .fetch_all(&mut *db)
-    .await
-    .map_err(db_error)?;
-    let has_project = articles_have_column(&mut *db, "project_id").await?;
-    let has_legacy_project = articles_have_column(&mut *db, "project").await?;
-    let link_predicate = match (has_project, has_legacy_project) {
-        (true, true) => "project_id=?1 OR (coalesce(project_id,'')='' AND project=?2)",
-        (true, false) => "project_id=?1 AND ?2 IS NOT NULL",
-        (false, true) => "?1 IS NOT NULL AND project=?2",
-        (false, false) => "0",
-    };
-    let note_count_sql =
-        format!("SELECT count(*) FROM articles WHERE deleted_at IS NULL AND ({link_predicate})");
-    let mut result = Vec::new();
-    for row in rows {
-        let id: String = row.get("id");
-        let milestones = project_rows(
-            &mut *db,
-            "SELECT json_object('id',id,'title',substr(title,1,160),
-            'definitionOfDone',substr(definition_of_done,1,240),'status',status,'dueDate',due_date)
-             FROM project_milestones WHERE project_id=? ORDER BY sort_order,id LIMIT 8",
-            &id,
-        )
-        .await?;
-        let tasks = project_rows(&mut *db, "SELECT json_object('id',id,'title',substr(title,1,160),'milestoneId',milestone_id,
-            'status',status,'dueDate',due_date,'currentFocus',substr(current_focus,1,160),
-            'waitingFor',substr(waiting_for,1,160),'resumeAction',substr(resume_action,1,160))
-             FROM project_tasks WHERE project_id=? AND deleted_at IS NULL AND status IN ('next','waiting','later')
-             ORDER BY CASE status WHEN 'next' THEN 0 WHEN 'waiting' THEN 1 ELSE 2 END,sort_order,id LIMIT 8", &id).await?;
-        let logs = project_rows(&mut *db, "SELECT json_object('taskId',task_id,'kind',kind,'body',substr(body,1,240),'createdAt',created_at)
-             FROM project_logs WHERE project_id=? ORDER BY created_at DESC,id DESC LIMIT 4", &id).await?;
-        let title: String = row.get("title");
-        let note_count = if has_project || has_legacy_project {
-            sqlx::query_scalar::<_, i64>(&note_count_sql)
-                .bind(&id)
-                .bind(&title)
-                .fetch_one(&mut *db)
-                .await
-                .map_err(db_error)?
-        } else {
-            0
-        };
-        result.push(json!({"boundFolder":bindings.get(&id),"linkedNoteCount":note_count,"id":id,"title":clip(&title,160),"outcome":clip(&row.get::<String,_>("outcome"),500),
-            "status":row.get::<String,_>("status"),"planningMode":row.get::<String,_>("planning_mode"),
-            "updatedAt":row.get::<String,_>("updated_at"),"milestones":milestones,"actions":tasks,"logs":logs}));
-    }
-    Ok(json!({"projects":result}))
 }
 
 async fn search_notes(db: &mut SqliteConnection, query: &str) -> Result<Value, String> {
@@ -1219,207 +1485,7 @@ async fn recent_health_meals(db: &mut SqliteConnection, since: &str, today: &str
     }).collect())
 }
 
-const FOLDER_ENTRIES: usize = 60;
-const FOLDER_SCAN_LIMIT: usize = 400;
-const FOLDER_FILE_CHARS: usize = 6_000;
-
-fn excluded_folder_entry(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    name.starts_with('.')
-        || matches!(
-            lower.as_str(),
-            "node_modules"
-                | "target"
-                | "dist"
-                | "desktop-dist"
-                | "build"
-                | "__pycache__"
-                | "id_rsa"
-                | "id_ed25519"
-        )
-        || [".pem", ".key", ".pfx", ".p12"]
-            .iter()
-            .any(|suffix| lower.ends_with(suffix))
-}
-
-#[cfg(windows)]
-fn is_cloud_reparse_tag(tag: u32) -> bool {
-    use windows_sys::Win32::System::SystemServices::{
-        IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_MASK, IO_REPARSE_TAG_ONEDRIVE,
-    };
-    tag == IO_REPARSE_TAG_ONEDRIVE || tag & !IO_REPARSE_TAG_CLOUD_MASK == IO_REPARSE_TAG_CLOUD
-}
-
-#[cfg(windows)]
-fn is_unsafe_folder_entry(path: &Path, metadata: &Metadata) -> bool {
-    use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
-    use windows_sys::Win32::{
-        Foundation::INVALID_HANDLE_VALUE,
-        Storage::FileSystem::{
-            FindClose, FindFirstFileW, FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FIND_DATAW,
-        },
-    };
-
-    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
-        return false;
-    }
-    // Inspect the entry itself. Only known cloud placeholders are safe to follow.
-    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-    let mut data = WIN32_FIND_DATAW::default();
-    // The path is NUL-terminated and the output points to a writable Win32 structure.
-    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
-    if handle == INVALID_HANDLE_VALUE {
-        return true;
-    }
-    // FindFirstFileW returned a live search handle.
-    unsafe { FindClose(handle) };
-    data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
-        || !is_cloud_reparse_tag(data.dwReserved0)
-}
-
-#[cfg(not(windows))]
-fn is_unsafe_folder_entry(_path: &Path, metadata: &Metadata) -> bool {
-    metadata.file_type().is_symlink()
-}
-
-fn folder_target(root: &Path, sub_path: &str) -> Result<(PathBuf, Metadata), String> {
-    const OUTSIDE: &str = "仅能访问项目绑定目录内的普通文件和文件夹。";
-    let relative = sub_path.replace('\\', "/");
-    if relative.starts_with('/') || relative.contains(':') || relative.chars().any(char::is_control)
-    {
-        return Err(OUTSIDE.into());
-    }
-    let mut target = root.to_owned();
-    let mut metadata = fs::metadata(root).map_err(|_| "无法读取项目绑定目录。")?;
-    for segment in relative
-        .split('/')
-        .filter(|part| !matches!(*part, "" | "."))
-    {
-        if excluded_folder_entry(segment) || segment.ends_with(['.', ' ']) {
-            return Err(OUTSIDE.into());
-        }
-        target.push(segment);
-        metadata = fs::symlink_metadata(&target).map_err(|_| "无法定位目录内的目标。")?;
-        if is_unsafe_folder_entry(&target, &metadata) {
-            return Err(OUTSIDE.into());
-        }
-    }
-    let target = target
-        .canonicalize()
-        .map_err(|_| "无法定位目录内的目标。")?;
-    let canonical_relative = target.strip_prefix(root).map_err(|_| OUTSIDE)?;
-    if canonical_relative
-        .components()
-        .any(|part| excluded_folder_entry(&part.as_os_str().to_string_lossy()))
-    {
-        return Err(OUTSIDE.into());
-    }
-    Ok((target, metadata))
-}
-
-fn folder_document(path: &Path, character_limit: usize) -> Result<Value, String> {
-    let docx = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("docx"));
-    let file = File::open(path).map_err(|_| "无法打开项目文件。")?;
-    let metadata = file.metadata().map_err(|_| "无法读取项目文件。")?;
-    if !metadata.is_file() || metadata.len() > MAX_ATTACHMENT_BYTES {
-        return Err("仅支持不超过 1 MiB 的普通文本或 DOCX 文件。".into());
-    }
-    let content = document_text(file, docx)?;
-    Ok(
-        json!({"text":clip(&content,character_limit),"truncated":content.chars().count()>character_limit}),
-    )
-}
-
-fn bound_folder_root(directory: &str) -> Result<PathBuf, String> {
-    const UNAVAILABLE: &str = "项目绑定目录已不可访问，请重新绑定。";
-    let binding = Path::new(directory);
-    let original = fs::symlink_metadata(binding).map_err(|_| UNAVAILABLE)?;
-    if !binding.is_absolute() || !original.is_dir() || is_unsafe_folder_entry(binding, &original) {
-        return Err(UNAVAILABLE.into());
-    }
-    let root = binding.canonicalize().map_err(|_| UNAVAILABLE)?;
-    #[cfg(windows)]
-    let unchanged = {
-        let actual = root.to_string_lossy();
-        let expected = directory.replace('\\', "/");
-        let actual = actual
-            .strip_prefix(r"\\?\")
-            .unwrap_or(&actual)
-            .replace('\\', "/");
-        expected
-            .trim_end_matches('/')
-            .eq_ignore_ascii_case(actual.trim_end_matches('/'))
-    };
-    #[cfg(not(windows))]
-    let unchanged = binding == root;
-    if !unchanged {
-        return Err(UNAVAILABLE.into());
-    }
-    Ok(root)
-}
-
-fn inspect_project_folder(
-    bindings: &HashMap<String, String>,
-    args: FolderInput,
-) -> Result<Value, String> {
-    let id = checked(args.project_id, 300)?;
-    let directory = bindings
-        .get(&id)
-        .ok_or("此项目尚未绑定文件夹。请在「项目与行动」中绑定本地文件夹。")?;
-    let root = bound_folder_root(directory)?;
-    let sub_path = args.sub_path.unwrap_or_default();
-    if sub_path.chars().count() > 800 {
-        return Err("目录内相对路径过长。".into());
-    }
-    let (target, metadata) = folder_target(&root, &sub_path)?;
-    if metadata.is_file() {
-        let mut document = folder_document(&target, FOLDER_FILE_CHARS)?;
-        document["kind"] = json!("file");
-        document["path"] = json!(sub_path);
-        return Ok(document);
-    }
-    if !metadata.is_dir() {
-        return Err("仅支持普通文件和文件夹。".into());
-    }
-    let mut listing = fs::read_dir(&target).map_err(|_| "无法列出项目文件夹。")?;
-    let mut entries = Vec::new();
-    for entry in listing.by_ref().take(FOLDER_SCAN_LIMIT).flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if excluded_folder_entry(&name) {
-            continue;
-        }
-        let path = entry.path();
-        if let Ok(metadata) = fs::symlink_metadata(&path) {
-            if !is_unsafe_folder_entry(&path, &metadata)
-                && (metadata.is_dir() || metadata.is_file())
-            {
-                entries.push((name, metadata.is_dir()));
-            }
-        }
-    }
-    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let truncated = entries.len() > FOLDER_ENTRIES || listing.next().is_some();
-    let entries: Vec<_> = entries.into_iter().take(FOLDER_ENTRIES)
-        .map(|(name, directory)| json!({"name":name,"kind":if directory {"directory"} else {"file"}}))
-        .collect();
-    let mut result =
-        json!({"kind":"directory","path":sub_path,"entries":entries,"truncated":truncated});
-    if target == root {
-        if let Ok((readme, metadata)) = folder_target(&root, "README.md") {
-            if metadata.is_file() {
-                if let Ok(preview) = folder_document(&readme, 1_500) {
-                    result["readme"] = preview;
-                }
-            }
-        }
-    }
-    Ok(result)
-}
-
-const MAX_ATTACHMENT_BYTES: u64 = 1024 * 1024;
+const MAX_TEXT_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Default)]
@@ -1431,7 +1497,7 @@ struct Attachment {
 }
 
 enum AttachmentContent {
-    Document { docx: bool, file: File },
+    Document { format: Option<document_extract::RichFormat>, file: File },
     Image { url: Option<String> },
 }
 
@@ -1457,6 +1523,9 @@ impl Attachments {
             let name = path.file_name().and_then(|name| name.to_str())
                 .ok_or("附件文件名无法读取。")?.to_owned();
             let extension = path.extension().and_then(|v| v.to_str()).unwrap_or_default().to_ascii_lowercase();
+            if extension == "doc" {
+                return Err(document_extract::LEGACY_DOC_ERROR.into());
+            }
             let file = File::open(path).map_err(|_| "无法打开附件。")?;
             let info = file.metadata().map_err(|_| "无法读取附件大小。")?;
             if !info.is_file() {
@@ -1474,10 +1543,14 @@ impl Attachments {
                 }
                 AttachmentContent::Image { url: Some(image_data_url(file, mime)?) }
             } else {
-                if info.len() > MAX_ATTACHMENT_BYTES {
-                    return Err("每个文本或 DOCX 附件不能超过 1 MiB。".into());
+                let format = document_extract::RichFormat::from_extension(&extension);
+                if format.is_some() && info.len() > document_extract::MAX_RICH_DOC_BYTES {
+                    return Err("每份富文档附件不能超过 50 MiB。".into());
                 }
-                AttachmentContent::Document { docx: extension == "docx", file }
+                if format.is_none() && info.len() > MAX_TEXT_FILE_BYTES {
+                    return Err("每份文本附件不能超过 2 MiB。".into());
+                }
+                AttachmentContent::Document { format, file }
             };
             files.push(Attachment { name, content });
         }
@@ -1515,20 +1588,25 @@ impl Attachments {
         let attachment = index
             .and_then(|index| self.0.get(index))
             .ok_or("只能读取本轮附带的文件。")?;
-        let AttachmentContent::Document { file, docx } = &attachment.content else {
+        let AttachmentContent::Document { file, format } = &attachment.content else {
             return Err("图片由本轮对话直接提供，无须读取正文。".into());
         };
         let mut file = file.try_clone().map_err(|_| "无法读取附件。")?;
-        let docx = *docx;
-        let content = tauri::async_runtime::spawn_blocking(move || {
+        let format = *format;
+        let (content, truncated) = tauri::async_runtime::spawn_blocking(move || {
             file.seek(SeekFrom::Start(0))
                 .map_err(|_| "无法读取附件。")?;
-            document_text(file, docx)
+            if let Some(format) = format {
+                let document = document_extract::extract_from_file(file, format)?;
+                Ok::<_, String>((document.text, document.truncated))
+            } else {
+                Ok((attachment_text(file)?, false))
+            }
         })
         .await
         .map_err(|_| "附件读取任务失败。")??;
         Ok(
-            json!({"name":attachment.name,"text":clip(&content,12_000),"truncated":content.chars().count()>12_000}),
+            json!({"name":attachment.name,"text":clip(&content,12_000),"truncated":truncated || content.chars().count()>12_000}),
         )
     }
 }
@@ -1546,14 +1624,11 @@ fn image_data_url(reader: impl Read, mime: &str) -> Result<String, String> {
     Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
 }
 
-fn document_text(reader: impl Read, docx: bool) -> Result<String, String> {
+fn attachment_text(reader: impl Read) -> Result<String, String> {
     let bytes = attachment_bytes(reader)?;
-    if docx {
-        return docx_text(bytes);
-    }
-    let value = String::from_utf8(bytes).map_err(|_| "仅支持 UTF-8 文本或 DOCX 正文。")?;
+    let value = String::from_utf8(bytes).map_err(|_| "仅支持 UTF-8 文本。")?;
     if value.contains('\0') {
-        return Err("仅支持 UTF-8 文本或 DOCX 正文。".into());
+        return Err("仅支持 UTF-8 文本。".into());
     }
     Ok(value)
 }
@@ -1561,63 +1636,21 @@ fn document_text(reader: impl Read, docx: bool) -> Result<String, String> {
 fn attachment_bytes(reader: impl Read) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     reader
-        .take(MAX_ATTACHMENT_BYTES + 1)
+        .take(MAX_TEXT_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "无法读取附件。")?;
-    if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
-        return Err("附件正文不能超过 1 MiB。".into());
+    if bytes.len() as u64 > MAX_TEXT_FILE_BYTES {
+        return Err("文本附件正文不能超过 2 MiB。".into());
     }
     Ok(bytes)
-}
-
-fn docx_text(bytes: Vec<u8>) -> Result<String, String> {
-    use quick_xml::events::Event;
-    let mut archive =
-        zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| "DOCX 格式有误。")?;
-    let xml = attachment_bytes(
-        archive
-            .by_name("word/document.xml")
-            .map_err(|_| "DOCX 缺少正文。")?,
-    )?;
-    let mut xml = quick_xml::Reader::from_reader(xml.as_slice());
-    let mut output = String::new();
-    let mut in_text = false;
-    loop {
-        match xml.read_event().map_err(|_| "DOCX 正文格式有误。")? {
-            Event::Start(tag) if tag.local_name().as_ref() == b"t" => in_text = true,
-            Event::End(tag) if tag.local_name().as_ref() == b"t" => in_text = false,
-            Event::End(tag) if tag.local_name().as_ref() == b"p" => output.push('\n'),
-            Event::Empty(tag) if tag.local_name().as_ref() == b"tab" => output.push('\t'),
-            Event::Empty(tag) if tag.local_name().as_ref() == b"br" => output.push('\n'),
-            Event::Text(text) if in_text => {
-                output.push_str(&text.xml_content().map_err(|_| "DOCX 正文编码有误。")?)
-            }
-            Event::GeneralRef(reference) if in_text => {
-                if let Some(character) = reference
-                    .resolve_char_ref()
-                    .map_err(|_| "DOCX 正文编码有误。")?
-                {
-                    output.push(character);
-                } else {
-                    let name = reference.decode().map_err(|_| "DOCX 正文编码有误。")?;
-                    output.push_str(
-                        quick_xml::escape::resolve_predefined_entity(&name)
-                            .ok_or("DOCX 正文包含未知实体。")?,
-                    );
-                }
-            }
-            Event::DocType(_) => return Err("DOCX 正文包含不受支持的文档定义。".into()),
-            Event::Eof => break,
-            _ => {}
-        }
-    }
-    Ok(output)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use sqlx::Executor;
+    use std::fs;
 
     #[test]
     fn repository_mentions_allow_mixed_path_separators() {
@@ -1750,15 +1783,14 @@ mod tests {
             .iter()
             .map(|tool| tool["function"]["name"].as_str().unwrap())
             .collect::<HashSet<_>>();
-        assert!(names.contains("inspect_project_folder"));
+        assert!(!names.contains("inspect_project_folder"));
+        for name in ["list_folder_tree", "search_folder_content", "read_folder_file"] {
+            assert!(names.contains(name));
+        }
         assert_eq!(names.len(), tools.len());
         assert!(decode::<Empty>(json!({})).is_ok());
         assert!(decode::<Empty>(json!({"unexpected":1})).is_err());
         assert!(decode::<ProjectsInput>(json!({"projectId":1})).is_err());
-        assert!(decode::<FolderInput>(json!({"projectId":"p","subPath":"chapters"})).is_ok());
-        assert!(decode::<FolderInput>(json!({"subPath":"chapters"})).is_err());
-        assert!(decode::<FolderInput>(json!({"projectId":"p","path":"D:/elsewhere"})).is_err());
-        assert_eq!(activity("inspect_project_folder"), "只读查看项目文件夹");
         assert!(decode::<SearchInput>(json!({})).is_err());
         assert!(checked("a".repeat(129), 128).is_err());
         assert!(decode::<AttachmentInput>(json!({"path":"somewhere"})).is_err());
@@ -1790,6 +1822,74 @@ mod tests {
     }
 
     #[test]
+    fn image_search_schema_and_gallery_define_read_only_bounded_results() {
+        let tools = tool_definitions();
+        let schema = &tools.iter().find(|tool| tool["function"]["name"] == "search_images")
+            .unwrap()["function"]["parameters"];
+        assert_eq!(schema["required"], json!(["query"]));
+        assert_eq!(schema["properties"]["count"]["maximum"], 4);
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(activity("search_images"), "检索参考图");
+        assert_eq!(decode::<SearchImages>(json!({"query":" 键盘 "})).unwrap().validated().unwrap(),
+            ("键盘".into(), None, 4));
+        for invalid in [json!({"query":"a","count":0}), json!({"query":"a","count":5}), json!({"query":" "})] {
+            assert!(decode::<SearchImages>(invalid).unwrap().validated().is_err());
+        }
+        assert!(decode::<SearchImages>(json!({"query":"a","file":"local.png"})).is_err());
+        assert!(image_gallery("搜索".into(), None, vec![]).card.is_none());
+    }
+
+    #[test]
+    fn curated_image_is_taken_from_the_verified_pool_for_the_same_source() {
+        let url = "https://source.example/page";
+        let draft: Picks = decode(json!({"items":[{"title":"外观","reason":"有来源","url":url,
+            "imageUrl":"https://unverified.example/other.png"}]})).unwrap();
+        let output = draft.present(&HashSet::from([url.to_owned()])).unwrap();
+        let (ActionCard::CuratedPicks { mut items, .. }, None) = output.card.unwrap() else { panic!("expected read-only picks"); };
+        let verified: Vec<VisualItem> = serde_json::from_value(json!([
+            {"title":"测试图","imageUrl":"https://cdn.example/photo.png","sourceUrl":url,"domain":"source.example"},
+            {"title":"其他来源","imageUrl":"https://cdn.example/different.png","sourceUrl":"https://source.example/other","domain":"source.example"}
+        ])).unwrap();
+        tauri::async_runtime::block_on(enrich_picks(&mut items, &verified));
+        assert_eq!(items[0].image_url.as_deref(), Some("https://cdn.example/photo.png"));
+    }
+
+    #[test]
+    fn note_plans_carry_valid_taxonomy_and_keep_the_confirmed_project() {
+        let payload = json!({
+            "title":"配置记录","markdown":"重启后检查日志","category":"practice",
+            "tags":[" ROS2 ","ros2","排查","终端","配置","超出上限"],"projectId":" p "
+        });
+        let plan = decode::<NoteInput>(payload.clone()).unwrap().plan().unwrap();
+        let mut card = plan.card();
+        let proposed = serde_json::to_value(&card).unwrap();
+        assert_eq!(proposed["category"], "practice");
+        assert_eq!(proposed["projectId"], "p");
+        assert_eq!(proposed["tags"], json!(["ROS2","排查","终端","配置"]));
+        let edited = plan.edited(Some(json!({"category":"knowledge","tags":["日志"]}))).unwrap();
+        card.confirm(&edited);
+        let confirmed = serde_json::to_value(card).unwrap();
+        assert_eq!(confirmed["category"], "knowledge");
+        assert_eq!(confirmed["tags"], json!(["日志"]));
+        assert_eq!(confirmed["projectId"], "p");
+        assert!(plan.edited(Some(json!({"projectId":"another"}))).is_err());
+        let mut invalid = payload;
+        invalid["category"] = json!("career");
+        assert!(decode::<NoteInput>(invalid).is_err());
+        let old_card = json!({"id":"old","type":"note_proposal","title":"旧笔记","markdown":"原文","confirmed":false});
+        assert!(serde_json::from_value::<ActionCard>(old_card).is_ok());
+        tauri::async_runtime::block_on(async {
+            use sqlx::Executor;
+            let mut db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+            db.execute("CREATE TABLE projects(id,status,is_draft); INSERT INTO projects VALUES('p','active',0),('archived','completed',0),('draft','active',1);").await.unwrap();
+            assert!(validate_note_project(&mut db, "p").await.is_ok());
+            for id in ["archived", "draft", "missing"] {
+                assert!(validate_note_project(&mut db, id).await.is_err());
+            }
+        });
+    }
+
+    #[test]
     fn picks_require_distinct_urls_from_this_run() {
         let found = HashSet::from(["https://example.org/real".to_owned()]);
         let selection = |url: &str| json!({"title":"精选","reason":"有出处","url":url});
@@ -1805,7 +1905,9 @@ mod tests {
             "https://example.org/real"
         );
         assert!(
-            matches!(note, Some(ActionPlan::SaveNote{sources,..}) if sources == ["https://example.org/real"])
+            matches!(note, Some(ActionPlan::SaveNote {
+                sources, taxonomy: NoteTaxonomy { category: Some(NoteCategory::Sources), .. }, ..
+            }) if sources == ["https://example.org/real"])
         );
         assert!(draft(vec![selection("https://example.org/made-up")])
             .present(&found)
@@ -1823,6 +1925,28 @@ mod tests {
     }
 
     #[test]
+    fn pick_tag_accepts_40_characters_and_rejects_41() {
+        let url = "https://example.org/real";
+        let found = HashSet::from([url.to_owned()]);
+        let draft = |tag: &str| {
+            decode::<Picks>(json!({"items":[{
+                "title":"精选", "reason":"有出处", "priceOrTag":tag, "url":url
+            }]}))
+            .unwrap()
+        };
+        let tag = "价".repeat(40);
+        let (card, _) = draft(&tag).present(&found).unwrap().card.unwrap();
+        assert_eq!(
+            serde_json::to_value(card).unwrap()["items"][0]["priceOrTag"],
+            tag
+        );
+        assert_eq!(
+            draft(&"价".repeat(41)).present(&found).err().as_deref(),
+            Some("文本应为 1 到 40 个字符。")
+        );
+    }
+
+    #[test]
     fn unlisted_attachments_large_documents_and_bad_docx_are_rejected() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1832,8 +1956,14 @@ mod tests {
             .block_on(Attachments::default().read("C:/private.txt"))
             .is_err());
         assert!(Attachments::open(vec!["relative.txt".into()]).is_err());
-        assert!(docx_text(b"not a docx".to_vec()).is_err());
         assert!(attachment_bytes(std::io::repeat(b'a')).is_err());
+        let fixture = folder_explore::tests::Fixture::new();
+        let path = fixture.0.join("note.docx");
+        let paths = vec![folder_explore::display_path(&path)];
+        fixture.write("note.docx", b"not a docx");
+        let invalid = Attachments::open(paths.clone()).unwrap();
+        assert!(runtime.block_on(invalid.read("attachment-1")).is_err());
+        drop(invalid);
         let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         use std::io::Write;
         archive
@@ -1845,10 +1975,9 @@ mod tests {
         archive
             .write_all(b"<w:document><w:p><w:r><w:t>a &amp; b</w:t></w:r></w:p></w:document>")
             .unwrap();
-        assert_eq!(
-            docx_text(archive.finish().unwrap().into_inner()).unwrap(),
-            "a & b\n"
-        );
+        fixture.write("note.docx", archive.finish().unwrap().into_inner());
+        let valid = Attachments::open(paths).unwrap();
+        assert_eq!(runtime.block_on(valid.read("attachment-1")).unwrap()["text"], "a & b\n");
     }
 
     #[cfg(windows)]
@@ -1878,49 +2007,44 @@ mod tests {
 
     #[test]
     fn project_folder_is_read_only_scoped_and_bounded() {
-        let fixture = std::env::temp_dir().join(format!("asaba-folder-{}", Uuid::new_v4()));
+        let fixture = std::env::current_dir().unwrap().join("target").join(format!("asaba-folder-{}", Uuid::new_v4()));
         let root = fixture.join("资料");
         fs::create_dir_all(root.join("chapters")).unwrap();
         fs::create_dir_all(root.join("node_modules")).unwrap();
         fs::write(root.join("README.md"), "论文资料").unwrap();
         fs::write(
             root.join("chapters").join("正文.txt"),
-            "章".repeat(FOLDER_FILE_CHARS + 1),
+            "章".repeat(6_001),
         )
         .unwrap();
         fs::write(fixture.join("outside.txt"), "私密").unwrap();
         fs::write(root.join(".env"), "secret").unwrap();
-        for index in 0..FOLDER_ENTRIES {
+        for index in 0..100 {
             fs::write(root.join(format!("资料-{index}.txt")), "").unwrap();
         }
         let bindings = HashMap::from([(
             "p".to_owned(),
-            root.canonicalize()
+            vec![root.canonicalize()
                 .unwrap()
                 .to_string_lossy()
                 .trim_start_matches(r"\\?\")
-                .to_owned(),
+                .to_owned()],
         )]);
-        let inspect = |project: &str, path: &str| {
-            inspect_project_folder(
-                &bindings,
-                FolderInput {
-                    project_id: project.into(),
-                    sub_path: Some(path.into()),
-                },
-            )
+        let list = |project: &str| {
+            folder_explore::execute("list_folder_tree", &bindings, &[], json!({"projectId":project}), None)
         };
-        let listing = inspect("p", "").unwrap();
-        assert_eq!(listing["kind"], "directory");
+        let read = |path: &str| {
+            folder_explore::execute("read_folder_file", &bindings, &[], json!({"projectId":"p","path":path}), None)
+        };
+        let listing = list("p").unwrap();
         assert_eq!(listing["readme"]["text"], "论文资料");
-        assert_eq!(listing["entries"].as_array().unwrap().len(), FOLDER_ENTRIES);
+        assert_eq!(listing["count"], 100);
         assert_eq!(listing["truncated"], true);
-        assert_eq!(listing["entries"][0]["name"], "chapters");
+        assert!(listing["entries"].as_str().unwrap().starts_with("D chapters ("));
         assert!(!listing.to_string().contains("node_modules"));
-        let file = inspect("p", r"chapters\正文.txt").unwrap();
-        assert_eq!(file["kind"], "file");
-        assert_eq!(file["truncated"], true);
-        assert!(!file["text"].as_str().unwrap().contains("私密"));
+        let file = read(r"chapters\正文.txt").unwrap();
+        assert_eq!(file["hasMore"], true);
+        assert_eq!(file["content"].as_str().unwrap().chars().count(), 6_000);
         for path in [
             "../outside.txt",
             r"chapters\..\..\outside.txt",
@@ -1932,17 +2056,17 @@ mod tests {
             "README.md:secret",
             "chapters/.. /outside.txt",
         ] {
-            assert!(inspect("p", path).is_err(), "{path}");
+            assert!(read(path).is_err(), "{path}");
         }
-        assert!(inspect("missing", "").unwrap_err().contains("项目与行动"));
+        assert!(list("missing").unwrap_err().contains("项目与行动"));
 
         #[cfg(unix)]
         let link = std::os::unix::fs::symlink(&fixture, root.join("escape"));
         #[cfg(windows)]
         let link = std::os::windows::fs::symlink_dir(&fixture, root.join("escape"));
         if link.is_ok() {
-            assert!(inspect("p", "escape/outside.txt").is_err());
-            assert!(!inspect("p", "").unwrap().to_string().contains("escape"));
+            assert!(read("escape/outside.txt").is_err());
+            assert!(!list("p").unwrap().to_string().contains("escape"));
             fs::remove_dir(root.join("escape"))
                 .or_else(|_| fs::remove_file(root.join("escape")))
                 .unwrap();
@@ -2002,7 +2126,7 @@ mod tests {
             assert_eq!(reading["focusSeconds"],300);
             assert_eq!(reading["aiBrief"]["stale"],true);
             assert!(reading["weather"].is_null());
-            let projects = query_projects(&mut connection, ProjectsInput { project_id:None,query:None }, &HashMap::from([("p".into(),"D:/资料".into())])).await.unwrap();
+            let projects = query_projects(&mut connection, ProjectsInput { project_id:None,query:None }, &HashMap::from([("p".into(),vec!["D:/资料".into()])])).await.unwrap();
             assert_eq!(projects["projects"][0]["boundFolder"],"D:/资料");
             assert_eq!(projects["projects"][0]["linkedNoteCount"],1);
             assert_eq!(projects["projects"][0]["actions"].as_array().unwrap().len(),1);

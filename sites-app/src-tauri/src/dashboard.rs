@@ -1,6 +1,6 @@
 use chrono::{NaiveDate, Utc};
 use reqwest::{
-    header::{ETAG, IF_NONE_MATCH},
+    header::{ACCEPT, ETAG, IF_NONE_MATCH},
     StatusCode,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -837,6 +837,7 @@ async fn request_json<T: DeserializeOwned>(
     etag: Option<&str>,
     allow_not_found: bool,
 ) -> Result<JsonResponse<T>, String> {
+    request = request.header(ACCEPT, "application/json");
     if let Some(value) = etag.filter(|value| !value.is_empty() && value.len() <= 200) {
         request = request.header(IF_NONE_MATCH, value);
     }
@@ -1176,6 +1177,13 @@ mod tests {
     use std::net::TcpListener;
 
     fn serve(responses: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        serve_checking_headers(responses, false)
+    }
+
+    fn serve_checking_headers(
+        responses: Vec<String>,
+        require_json_and_gzip: bool,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
@@ -1203,7 +1211,21 @@ mod tests {
                     assert_eq!(stream.read(&mut byte).unwrap(), 1);
                     request.push(byte[0]);
                 }
-                requests.push(String::from_utf8(request).unwrap());
+                let request = String::from_utf8(request).unwrap();
+                let accepts = |header: &str, token: &str| {
+                    request.lines().filter_map(|line| line.split_once(':')).any(|(name, value)| {
+                        name.eq_ignore_ascii_case(header)
+                            && value.split(',').any(|part| part.trim().eq_ignore_ascii_case(token))
+                    })
+                };
+                let response = if require_json_and_gzip
+                    && !(accepts("accept", "application/json") && accepts("accept-encoding", "gzip"))
+                {
+                    "HTTP/1.1 406 Not Acceptable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    &response
+                };
+                requests.push(request);
                 stream.write_all(response.as_bytes()).unwrap();
             }
             requests
@@ -1267,6 +1289,20 @@ mod tests {
             .unwrap();
         assert!(error.contains("无法连接晨间数据源"));
         assert_eq!(server.join().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn ai_brief_accepts_gzip_and_json_from_all_endpoints() {
+        let (home, server) = serve_checking_headers(vec![
+            json_response(r#"{"items":[{"id":"1","title":"示例动态"}]}"#),
+            json_response(r#"{"items":[]}"#),
+            json_response(r#"{"report":{"date":"2026-11-10","lead":"今日摘要"}}"#),
+        ], true);
+        let brief = runtime().block_on(fetch_ai_brief(&client().unwrap(), &home, None))
+            .unwrap().value.unwrap();
+        assert_eq!(brief.items[0].title, "示例动态");
+        assert!(brief.warnings.is_empty());
+        assert_eq!(server.join().unwrap().len(), 3);
     }
 
     #[test]

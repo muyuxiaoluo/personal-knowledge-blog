@@ -7,6 +7,7 @@ ENV DATA_DIR=/data
 
 COPY --chown=node:node package.json ./
 COPY --chown=node:node src ./src
+COPY --chown=node:node public ./public
 
 RUN mkdir -p /data && chown node:node /data
 

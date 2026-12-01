@@ -62,13 +62,14 @@ function getMenuPosition(rect: DOMRect): { left: number; top?: number; bottom?: 
   };
 }
 
-export function SelectMenu({ value, options, onChange, label, disabled = false, className = "" }: {
+export function SelectMenu({ value, options, onChange, label, disabled = false, className = "", inline = false }: {
   value: string;
   options: SelectOption[];
   onChange: (value: string) => void;
   label: string;
   disabled?: boolean;
   className?: string;
+  inline?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -108,8 +109,35 @@ export function SelectMenu({ value, options, onChange, label, disabled = false, 
     close();
   }
 
-  const rect = open ? triggerRef.current?.getBoundingClientRect() : null;
+  const rect = open && !inline ? triggerRef.current?.getBoundingClientRect() : null;
   const menuPosition = rect ? getMenuPosition(rect) : null;
+  const menu = open ? <div
+      ref={listRef}
+      id={`${id}-listbox`}
+      className="ui-select-menu"
+      role="listbox"
+      tabIndex={-1}
+      aria-label={label}
+      style={menuPosition ?? undefined}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); return close(); }
+        if (event.key === "Tab") return close(false);
+        if (event.key === "ArrowDown") { event.preventDefault(); move(1); }
+        if (event.key === "ArrowUp") { event.preventDefault(); move(-1); }
+        if (event.key === "Home") { event.preventDefault(); setActiveIndex(0); }
+        if (event.key === "End") { event.preventDefault(); setActiveIndex(options.length - 1); }
+        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); choose(options[activeIndex]); }
+      }}
+    >{options.map((option, index) => <button
+      type="button"
+      role="option"
+      aria-selected={option.value === value}
+      disabled={option.disabled}
+      className={`${option.value === value ? "selected" : ""} ${index === activeIndex ? "active" : ""}`}
+      key={option.value}
+      onMouseEnter={() => setActiveIndex(index)}
+      onClick={() => choose(option)}
+    ><span>{option.label}</span>{option.value === value && <i>✓</i>}</button>)}</div> : null;
   return <div className={`ui-select${open ? " open" : ""}${className ? ` ${className}` : ""}`}>
     <button
       ref={triggerRef}
@@ -128,32 +156,7 @@ export function SelectMenu({ value, options, onChange, label, disabled = false, 
         }
       }}
     ><span>{selected?.label ?? "请选择"}</span><i aria-hidden="true">⌄</i></button>
-    {open && rect && createPortal(<div
-      ref={listRef}
-      id={`${id}-listbox`}
-      className="ui-select-menu"
-      role="listbox"
-      tabIndex={-1}
-      aria-label={label}
-      style={menuPosition ?? undefined}
-      onKeyDown={(event) => {
-        if (event.key === "Escape" || event.key === "Tab") return close(event.key === "Escape");
-        if (event.key === "ArrowDown") { event.preventDefault(); move(1); }
-        if (event.key === "ArrowUp") { event.preventDefault(); move(-1); }
-        if (event.key === "Home") { event.preventDefault(); setActiveIndex(0); }
-        if (event.key === "End") { event.preventDefault(); setActiveIndex(options.length - 1); }
-        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); choose(options[activeIndex]); }
-      }}
-    >{options.map((option, index) => <button
-      type="button"
-      role="option"
-      aria-selected={option.value === value}
-      disabled={option.disabled}
-      className={`${option.value === value ? "selected" : ""} ${index === activeIndex ? "active" : ""}`}
-      key={option.value}
-      onMouseEnter={() => setActiveIndex(index)}
-      onClick={() => choose(option)}
-    ><span>{option.label}</span>{option.value === value && <i>✓</i>}</button>)}</div>, document.body)}
+    {inline ? menu : rect && menu && createPortal(menu, triggerRef.current?.closest("dialog[open]") ?? document.body)}
   </div>;
 }
 

@@ -117,7 +117,7 @@ const preferenceKeys = [
 const mappings: EntityMapping[] = [
   { entityType: "article", table: "articles", idColumn: "id", excludedColumns: ["version", "device_id", "sync_status"], softDelete: true },
   { entityType: "attachment", table: "attachments", idColumn: "id", excludedColumns: ["version", "device_id", "sync_status", "orphaned_at"], softDelete: true },
-  { entityType: "project", table: "projects", idColumn: "id" },
+  { entityType: "project", table: "projects", idColumn: "id", excludedColumns: ["runbook_json", "mounted_docs_json"] },
   { entityType: "milestone", table: "project_milestones", idColumn: "id" },
   { entityType: "task", table: "project_tasks", idColumn: "id", softDelete: true },
   { entityType: "log", table: "project_logs", idColumn: "id" },

@@ -26,6 +26,10 @@ export function isDeepSeekOfficial(apiBaseUrl: string) {
   return apiBaseUrl === DEFAULT_API_BASE_URL || apiBaseUrl === DEFAULT_API_BASE_URL + "/v1";
 }
 
+export function supportsAsabaDeepThinking({ apiBaseUrl, model }: AsabaProviderSettings) {
+  return isDeepSeekOfficial(apiBaseUrl) && (model === "deepseek-flash" || model === "deepseek-v4-pro");
+}
+
 export function settingsForAsabaProvider(apiBaseUrl: string): AsabaProviderSettings {
   const base = normalizeApiBaseUrl(apiBaseUrl);
   let model = "";

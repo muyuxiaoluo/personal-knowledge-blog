@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f8f6f2">
+  <title>浅羽轻助手</title>
+  <link rel="manifest" href="/mobile/manifest.json">
+  <link rel="stylesheet" href="/mobile/style.css">
+  <script type="module" src="/mobile/app.mjs"></script>
+</head>
+<body>
+  <header class="top">
+    <h1>浅羽轻助手</h1>
+    <button id="logout" class="quiet" type="button" hidden>退出</button>
+  </header>
+  <main>
+    <form id="login" class="card stack">
+      <h2>登录同步账户</h2>
+      <label>用户名<input name="username" autocomplete="username" required maxlength="100"></label>
+      <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
+      <button class="primary" type="submit">登录</button>
+    </form>
+    <p id="notice" class="notice" role="status" hidden></p>
+    <div id="workspace" hidden>
+      <section id="capture" class="stack" aria-labelledby="capture-title">
+        <form id="deposit" class="card stack">
+          <h2 id="capture-title">随手投递</h2>
+          <fieldset class="kinds">
+            <legend class="visually-hidden">投递分类</legend>
+            <label><input type="radio" name="kind" value="meal"><span>餐食</span></label>
+            <label><input type="radio" name="kind" value="expense"><span>记一笔</span></label>
+            <label><input type="radio" name="kind" value="note" checked><span>随记</span></label>
+            <label><input type="radio" name="kind" value="link"><span>链接</span></label>
+          </fieldset>
+          <label>内容<textarea name="text" rows="4" maxlength="8000" placeholder="记下这次想带回电脑的内容"></textarea></label>
+          <div class="row">
+            <label class="button quiet">拍照<input id="camera" class="visually-hidden" type="file" accept="image/*" capture="environment"></label>
+            <label class="button quiet">选图<input id="photo" class="visually-hidden" type="file" accept="image/*"></label>
+            <button id="remove-picture" class="quiet" type="button" hidden>移除图片</button>
+          </div>
+          <img id="picture" class="preview" alt="待投递图片" hidden>
+          <button class="primary" type="submit">投递到电脑</button>
+        </form>
+        <section class="card stack" aria-labelledby="recent-title">
+          <div class="row spread"><h2 id="recent-title">最近投递</h2><button id="refresh-items" class="quiet" type="button">刷新</button></div>
+          <ul id="recent"></ul>
+        </section>
+      </section>
+      <section id="chat" class="stack" aria-labelledby="chat-title" hidden>
+        <div class="card stack">
+          <h2 id="chat-title">问浅羽</h2>
+          <p class="muted">浅羽会参考电脑最近推送的随身快照。</p>
+          <div id="messages" class="stack" aria-label="对话"></div>
+          <form id="question" class="stack">
+            <label>想问什么<textarea name="question" rows="3" maxlength="4000" required></textarea></label>
+            <button class="primary" type="submit">发送</button>
+          </form>
+        </div>
+      </section>
+      <section id="snapshot" class="card stack" aria-labelledby="snapshot-title" hidden>
+        <div class="row spread"><h2 id="snapshot-title">随身看</h2><button id="refresh-snapshot" class="quiet" type="button">刷新</button></div>
+        <p class="muted" id="snapshot-time"></p>
+        <div id="snapshot-details" class="stack"></div>
+      </section>
+    </div>
+  </main>
+  <nav id="tabs" class="tabs" aria-label="手机轻协同" hidden>
+    <button type="button" data-view="capture" aria-current="page">随手投递</button>
+    <button type="button" data-view="chat">问浅羽</button>
+    <button type="button" data-view="snapshot">随身看</button>
+  </nav>
+</body>
+</html>

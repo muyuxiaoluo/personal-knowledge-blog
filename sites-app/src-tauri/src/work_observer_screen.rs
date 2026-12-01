@@ -20,17 +20,13 @@ pub(crate) fn capture() -> Result<Vec<u8>, String> {
 }
 
 #[cfg(windows)]
-pub(crate) fn activity() -> DesktopActivity {
-    use windows_sys::Win32::{
-        Foundation::CloseHandle,
-        System::{StationsAndDesktops::*, SystemInformation::GetTickCount, Threading::*},
-        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
-    };
+pub(crate) fn desktop_available() -> bool {
+    use windows_sys::Win32::System::StationsAndDesktops::*;
     // A locked or secure input desktop must never be sampled.
     unsafe {
         let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
         if desktop.is_null() {
-            return DesktopActivity::default();
+            return false;
         }
         let mut name = [0u16; 128];
         let mut needed = 0;
@@ -45,18 +41,54 @@ pub(crate) fn activity() -> DesktopActivity {
             .iter()
             .position(|value| *value == 0)
             .unwrap_or(name.len());
-        let available =
-            read_name && String::from_utf16_lossy(&name[..end]).eq_ignore_ascii_case("Default");
         CloseDesktop(desktop);
-        if !available {
+        read_name && String::from_utf16_lossy(&name[..end]).eq_ignore_ascii_case("Default")
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn input_idle_seconds() -> u32 {
+    use windows_sys::Win32::{
+        System::SystemInformation::GetTickCount,
+        UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
+    };
+    let mut input = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    unsafe {
+        if GetLastInputInfo(&mut input) != 0 {
+            GetTickCount().wrapping_sub(input.dwTime) / 1000
+        } else {
+            u32::MAX
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn activity() -> DesktopActivity {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::*,
+        UI::WindowsAndMessaging::*,
+    };
+    if !desktop_available() {
+        return DesktopActivity::default();
+    }
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.is_null() {
             return DesktopActivity::default();
         }
-        let window = GetForegroundWindow();
         let mut title = [0u16; 512];
         let length = GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32).max(0) as usize;
         let mut process_id = 0;
         GetWindowThreadProcessId(window, &mut process_id);
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id);
+        let process = if process_id == 0 {
+            std::ptr::null_mut()
+        } else {
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id)
+        };
         let mut application = String::new();
         let mut executable = String::new();
         if !process.is_null() {
@@ -71,20 +103,11 @@ pub(crate) fn activity() -> DesktopActivity {
             }
             CloseHandle(process);
         }
-        let mut input = LASTINPUTINFO {
-            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-            dwTime: 0,
-        };
-        let idle_seconds = if GetLastInputInfo(&mut input) != 0 {
-            GetTickCount().wrapping_sub(input.dwTime) / 1000
-        } else {
-            u32::MAX
-        };
         DesktopActivity {
             title: String::from_utf16_lossy(&title[..length]),
             application,
-            idle_seconds,
-            available,
+            idle_seconds: input_idle_seconds(),
+            available: true,
             window: window as usize,
             process_id,
             executable,

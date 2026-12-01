@@ -70,7 +70,7 @@ fn show_dialog(app: &tauri::AppHandle, body: &str, session_id: Option<&str>) -> 
         .name("focus-reminder-dialog".into())
         .spawn(move || {
             let _guard = DialogGuard;
-            let title = wide("投入提醒 · 个人工作台");
+            let title = wide("投入提醒 · 浅羽");
             let instruction = wide(if session_id.is_some() {
                 "还在投入吗？"
             } else {
@@ -152,7 +152,7 @@ fn wide(value: &str) -> Vec<u16> {
 
 fn register_identity(app: &tauri::AppHandle) -> Result<(), String> {
     let id = &app.config().identifier;
-    let name = app.config().product_name.as_deref().unwrap_or("个人工作台");
+    let name = app.config().product_name.as_deref().unwrap_or("浅羽");
     let directory = app
         .path()
         .app_config_dir()

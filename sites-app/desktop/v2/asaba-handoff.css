@@ -1,0 +1,47 @@
+@layer asaba {
+  .asaba-handoff-banner,
+  .asaba-handoff-brief {
+    flex-shrink: 0;
+    color: var(--v2-ink);
+    background: var(--v2-bg, #f4f7fc);
+    border: 1px solid var(--v2-border, #dee6f2);
+    border-radius: 12px;
+    font-size: 13px;
+  }
+
+  .asaba-handoff-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 14px;
+    margin-bottom: -8px;
+    padding: 7px 10px 7px 12px;
+  }
+
+  .asaba-handoff-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .asaba-handoff-brief { padding: 10px 14px; }
+
+  .asaba-handoff-brief > h2 {
+    margin: 0;
+    font-size: 15px;
+  }
+
+  .asaba-handoff-brief > summary {
+    cursor: pointer;
+    color: var(--v2-muted);
+  }
+
+  .asaba-handoff-content {
+    overflow-wrap: anywhere;
+    padding-top: 6px;
+  }
+
+  .asaba-handoff-content > .ui-button { color: var(--v2-accent-ink); }
+}

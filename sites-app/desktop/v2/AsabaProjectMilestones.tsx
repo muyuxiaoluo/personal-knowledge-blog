@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import type { Milestone, MilestoneStatus } from "../../app/project-types";
-import { Button, SelectMenu } from "../DesktopControls";
+import { Button, SelectMenu, useConfirmDialog } from "../DesktopControls";
 
 const statusOptions = [
   { value: "planned", label: "计划中" },
   { value: "current", label: "进行中" },
   { value: "completed", label: "已完成" },
-  { value: "superseded", label: "已替代" },
 ];
+const superseded = { value: "superseded", label: "已替代", disabled: true };
 const dateKinds = [{ value: "target", label: "目标日" }, { value: "deadline", label: "截止日" }];
 
 type Props = {
@@ -15,9 +15,11 @@ type Props = {
   milestones: Milestone[];
   busy: boolean;
   onSave: (draft: Milestone, original?: Milestone) => Promise<boolean>;
+  onRemove: (id: string) => Promise<boolean>;
 };
 
-export default function AsabaProjectMilestones({ projectId, milestones, busy, onSave }: Props) {
+export default function AsabaProjectMilestones({ projectId, milestones, busy, onSave, onRemove }: Props) {
+  const confirm = useConfirmDialog();
   const [draft, setDraft] = useState<Milestone | null>(null);
   const editorRef = useRef<HTMLFormElement>(null);
   const editingId = draft?.id;
@@ -35,6 +37,13 @@ export default function AsabaProjectMilestones({ projectId, milestones, busy, on
     });
   }
 
+  async function remove(item: Milestone) {
+    if (await confirm({ title: "删除这个里程碑？", subject: item.title,
+      description: "关联行动会保留，并解除里程碑关联。", confirmLabel: "删除里程碑", tone: "danger" })) {
+      await onRemove(item.id);
+    }
+  }
+
   function renderEditor(item: Milestone) {
     return (
       <form ref={editorRef} className="asaba-v2-inline-form asaba-v2-milestone-editor" onSubmit={async (event) => {
@@ -46,7 +55,8 @@ export default function AsabaProjectMilestones({ projectId, milestones, busy, on
         <div className="asaba-v2-milestone-fields">
           <div className="asaba-v2-field">
             <span>状态</span>
-            <SelectMenu label="里程碑状态" value={item.status} options={statusOptions} onChange={(value) => setDraft({ ...item, status: value as MilestoneStatus })} />
+            <SelectMenu label="里程碑状态" value={item.status} options={item.status === "superseded" ? [...statusOptions, superseded] : statusOptions}
+              onChange={(value) => setDraft({ ...item, status: value as MilestoneStatus })} />
           </div>
           <label className="asaba-v2-field">日期<input type="date" value={item.dueDate} onChange={(event) => setDraft({ ...item, dueDate: event.target.value })} /></label>
           <div className="asaba-v2-field">
@@ -74,10 +84,13 @@ export default function AsabaProjectMilestones({ projectId, milestones, busy, on
           <div className="asaba-v2-task-row">
             <div>
               <strong>{item.title}</strong>
-              <small>{statusOptions.find(({ value }) => value === item.status)?.label}{item.dueDate && ` · ${item.dueDateKind === "target" ? "目标日" : "截止日"} ${item.dueDate}`}</small>
+              <small>{item.status === "superseded" ? superseded.label : statusOptions.find(({ value }) => value === item.status)?.label}{item.dueDate && ` · ${item.dueDateKind === "target" ? "目标日" : "截止日"} ${item.dueDate}`}</small>
             </div>
-            <Button size="small" variant="ghost" aria-expanded={draft?.id === item.id} aria-label={`编辑里程碑 ${item.title}`}
-              disabled={busy || !!draft} onClick={() => setDraft({ ...item })}>编辑</Button>
+            <div className="asaba-v2-card-actions">
+              <Button size="small" variant="ghost" aria-expanded={draft?.id === item.id} aria-label={`编辑里程碑 ${item.title}`}
+                disabled={busy || !!draft} onClick={() => setDraft({ ...item })}>编辑</Button>
+              <Button size="small" variant="ghost" aria-label={`删除里程碑 ${item.title}`} disabled={busy || !!draft} onClick={() => void remove(item)}>删除</Button>
+            </div>
           </div>
           {draft?.id === item.id && renderEditor(draft)}
         </div>

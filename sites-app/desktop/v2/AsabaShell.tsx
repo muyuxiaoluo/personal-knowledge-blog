@@ -1,45 +1,49 @@
 import "../styles/asaba-shell.css";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { isTauri } from "@tauri-apps/api/core";
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import asabaAvatar from "../asaba.webp";
-import { rainVerdict } from "../../app/dashboard-helpers";
-import type { AiBriefSnapshot, WeatherSnapshot } from "../../app/dashboard-types";
 import type { DashboardRepository } from "../../app/data/dashboard-repository";
 import type { FinanceRepository } from "../../app/data/finance-repository";
 import type { HealthRepository } from "../../app/data/health-repository";
 import type { SqliteArticleRepository } from "../../app/data/sqlite-article-repository";
 import type { SqliteProjectRepository } from "../../app/data/sqlite-project-repository";
-import { localDate } from "../../app/date-helpers";
-import type { ProjectDetail, ProjectSummary } from "../../app/project-types";
+import type { ProjectSummary } from "../../app/project-types";
 import type { AttachmentRepository } from "../../app/data/attachment-repository";
+import type { AsabaActionEdits } from "../../app/asaba-agent-types";
 import type { QuickLink } from "../../app/workspace-preferences";
-import { asabaAgentApi } from "../asabaAgentApi";
+import type { AsabaHeartbeatItem, AsabaHeartbeatOpen } from "../asabaHeartbeatApi";
 import { companionApi } from "../companionApi";
-import { Button, useConfirmDialog } from "../DesktopControls";
+import { Button } from "../DesktopControls";
 import { openQuickLink } from "../integrationApi";
 import type { LifeView } from "./AsabaLifeView";
-import { projectProgressPrompt, upcomingProjectActions } from "./asabaProjectList";
+import { projectProgressPrompt, type ProjectQuestion } from "./asabaProjectList";
 import { AsabaQuickLinkIcon } from "./AsabaQuickLinkIcon";
 import { orderedQuickLinks } from "./asabaQuickLinks";
 import { formatBalanceAmount, useAsabaProvider } from "./useAsabaProvider";
 import { useAsabaPetVisibility } from "./useAsabaPetVisibility";
-import { AsabaActionCardView } from "./AsabaActionCardView";
+import { useAsabaAmbientRefresh } from "./useAsabaAmbientRefresh";
+import { AsabaConversationHub } from "./AsabaConversationHub";
+import { AsabaHeartbeatSetting } from "./AsabaHeartbeatSetting";
+import { AsabaProfileModal } from "./AsabaProfileModal";
+import { projectSessionId } from "./asabaSessionFeed";
 import { useAsabaAgent, type AgentMood } from "./useAsabaAgent";
-import { AsabaComposer } from "./AsabaComposer";
+import { useAsabaHeartbeat } from "./useAsabaHeartbeat";
+import { useAsabaMobileInbox } from "./useAsabaMobileInbox";
+import { useAsabaComposerInput } from "./useAsabaComposerInput";
 import { useAsabaComposerMedia, type ScreenDraft } from "./useAsabaComposerMedia";
 const AsabaTimelineCard = lazy(() => import("./AsabaTimelineCard"));
 
-const AiMarkdown = lazy(async () => ({ default: (await import("../AiMarkdown")).AiMarkdown }));
-
 const AsabaNotesPane = lazy(() => import("./AsabaNotesPane"));
-const AsabaProjectPanel = lazy(() => import("./AsabaProjectPanel"));
+const AsabaProjectsView = lazy(() => import("./AsabaProjectsView"));
 const AsabaLifeView = lazy(() => import("./AsabaLifeView"));
 const AsabaQuickLinksCard = lazy(() => import("./AsabaQuickLinksCard"));
 const AsabaModelCard = lazy(() => import("./AsabaModelCard"));
+const AsabaImageSearchCard = lazy(() => import("./AsabaImageSearchCard"));
+const AsabaMcpSettingsCard = lazy(() => import("./AsabaMcpSettingsCard"));
+const AsabaMobileBridgeCard = lazy(() => import("./AsabaMobileBridgeCard"));
+const AsabaMobileInboxDrawer = lazy(() => import("./AsabaMobileInboxDrawer"));
 
 type ShellTab = "hub" | "projects" | "memory" | "sensors";
-type ProjectViewMode = "active" | "archived";
 
 export type AsabaShellProps = {
   articleRepository: SqliteArticleRepository;
@@ -55,19 +59,13 @@ export type AsabaShellProps = {
   dataSafetySettings: ReactNode;
   screenDraft: ScreenDraft | null;
   onScreenDraftHandled: () => void;
+  companionConversation?: { sessionId: string } | null;
+  onCompanionConversationHandled?: () => void;
   onRepositoryChange?: () => void;
   onSaveQuickLinks: (links: QuickLink[]) => Promise<void>;
   onCreateBackup: () => void;
   onRestoreBackup: () => void;
   onOpenLegacyWorkbench: () => void;
-};
-
-type AmbientSummary = {
-  weatherLine: string;
-  sleepLine: string;
-  aiBriefLead: string;
-  aiBriefItems: Array<{ title: string; summary: string }>;
-  onlineCount: number;
 };
 
 const MOOD_LABELS: Record<AgentMood | "happy", string> = {
@@ -81,15 +79,9 @@ const MOOD_LABELS: Record<AgentMood | "happy", string> = {
 };
 
 const PAT_LINES = [
-  "我在呢！有什么拿不准的事直接丢给我筛选就好。",
-  "别太累啦，喝口水歇 3 分钟，后台任务我替你盯着。",
-  "信息再多也不用慌，我来帮你挑出最值得看的那几条。",
-];
-
-const STARTER_PROMPTS = [
-  { label: "🎯 明年求职做什么项目？", text: "结合我的个人档案和已有项目，帮我规划一个适合明年投简历求职的项目方向。" },
-  { label: "◈ 查查手头项目卡在哪", text: "帮我看看我现在正在推进的项目做到哪一步了，下一步最该先做什么？" },
-  { label: "🧦 寝室实用好物降噪筛选", text: "最近天气变冷，在寝室坐着脚有点冷，帮我筛选几个限功率又安静的靠谱方案。" },
+  "摸完啦，刚才那件事可以往前推了。",
+  "先喝口水，别等到嘴比文档还干。",
+  "纠结半天了？挑个小步骤试一下。",
 ];
 
 export function AsabaShell({
@@ -106,18 +98,20 @@ export function AsabaShell({
   dataSafetySettings,
   screenDraft,
   onScreenDraftHandled,
+  companionConversation,
+  onCompanionConversationHandled,
   onRepositoryChange,
   onSaveQuickLinks,
   onCreateBackup,
   onRestoreBackup,
   onOpenLegacyWorkbench,
 }: AsabaShellProps) {
-  const confirmDialog = useConfirmDialog();
   const [tab, setActiveTab] = useState<ShellTab>("hub");
   const [lifeView, setLifeView] = useState<LifeView | null>(null);
   const activeNavTab = lifeView ? null : tab;
 
   function setTab(next: ShellTab) {
+    if (next === "memory") setNotesMounted(true);
     setLifeView(null);
     setActiveTab(next);
   }
@@ -126,40 +120,25 @@ export function AsabaShell({
   const [patLine, setPatLine] = useState("");
 
   // Hub composer state
-  const [input, setInput] = useState("");
   const [listening, setListening] = useState(false);
 
   // Projects view state
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
-  const [projectView, setProjectView] = useState<ProjectViewMode>("active");
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
-  const [selectedProject, setSelectedProject] = useState<ProjectDetail | null>(null);
-  const [projectReadError, setProjectReadError] = useState(false);
   const [projectRevision, setProjectRevision] = useState(0);
-  const [folders, setFolders] = useState<Map<string, string | null>>(new Map());
-  const locallyChangedFolders = useRef(new Set<string>());
 
-  // Notes & Profile modal state
   const [profileOpen, setProfileOpen] = useState(false);
-  const [profileText, setProfileText] = useState("");
-  const [profileLoaded, setProfileLoaded] = useState(false);
-  const [profileSaving, setProfileSaving] = useState(false);
-  const [noteFocusId, setNoteFocusId] = useState<string | null>(null);
+  const [notesMounted, setNotesMounted] = useState(false);
+  const [noteRequest, setNoteRequest] = useState<{ id: string | null } | null>(null);
+  const [hasNoteDraft, setHasNoteDraft] = useState(false);
 
   // Sensors, DeepSeek Balance & Quick Links state
-  const [ambient, setAmbient] = useState<AmbientSummary>({
-    weatherLine: "未缓存天气",
-    sleepLine: "暂无近期睡眠",
-    aiBriefLead: "",
-    aiBriefItems: [],
-    onlineCount: 0,
-  });
+  const { ambient, loadAmbient } = useAsabaAmbientRefresh(dashboardRepository, healthRepository, activeNavTab === "hub", dataRevision, setNotice);
   const provider = useAsabaProvider(setNotice);
   const { official, hasKey: hasDeepSeekKey, balance, balanceLoading, refreshBalance } = provider;
   const pet = useAsabaPetVisibility(setNotice);
 
-  const streamEndRef = useRef<HTMLDivElement>(null);
-  const prevBusyRef = useRef(false);
+  const prevRunRef = useRef<{ sessionId: string; busy: boolean } | null>(null);
   const repositories = useMemo(
     () => ({ projects: projectRepository, articles: articleRepository }),
     [projectRepository, articleRepository],
@@ -174,26 +153,6 @@ export function AsabaShell({
     }
   }, [projectRepository]);
 
-  useEffect(() => {
-    if (tab !== "projects" || lifeView || !isTauri()) return;
-    let active = true;
-    locallyChangedFolders.current.clear();
-    for (const { id } of projects) {
-      void companionApi.repository(id).then((folder) => {
-        if (!active || locallyChangedFolders.current.has(id)) return;
-        setFolders((current) => new Map(current).set(id, folder));
-      }).catch(() => {
-        if (active) setNotice("部分项目的文件夹绑定暂时无法读取。");
-      });
-    }
-    return () => { active = false; };
-  }, [tab, lifeView, projects, dataRevision]);
-
-  function updateFolder(id: string, folder: string | null) {
-    locallyChangedFolders.current.add(id);
-    setFolders((current) => new Map(current).set(id, folder));
-  }
-
   function projectsChanged() {
     void loadProjects();
     setProjectRevision((current) => current + 1);
@@ -205,69 +164,9 @@ export function AsabaShell({
     onRepositoryChange?.();
   }
 
-  const ambientRequest = useRef(0);
-  const loadAmbient = useCallback(async () => {
-    const request = ++ambientRequest.current;
-    const today = localDate();
-    let onlineCount = 0;
-    let weatherLine = "未配置城市或待刷新";
-    let aiBriefLead = "";
-    let aiBriefItems: Array<{ title: string; summary: string }> = [];
-    let sleepLine = "暂无近期睡眠";
-
-    try {
-      const prefs = await dashboardRepository.getPreferences();
-      if (prefs.modules.weather && prefs.location) {
-        weatherLine = `${prefs.location.name} · 待刷新`;
-        const key = `weather:${prefs.location.latitude.toFixed(4)}:${prefs.location.longitude.toFixed(4)}`;
-        const cached = await dashboardRepository.getCache<WeatherSnapshot>(key);
-        if (cached?.value) {
-          onlineCount += 1;
-          const todayForecast = cached.value.daily?.find((d) => d.date === today);
-          const temp = cached.value.current?.temperature;
-          const verdict = rainVerdict(cached.value);
-          const rain = todayForecast?.precipitationProbabilityMax;
-          weatherLine = [
-            temp !== undefined ? `${Math.round(temp)}°C` : "",
-            verdict.tone !== "unlikely" ? verdict.label : "",
-            rain && rain >= 40 ? `降水 ${rain}%` : "",
-          ].filter(Boolean).join(" · ") || "已缓存";
-        }
-      }
-      const briefCache = await dashboardRepository.getCache<AiBriefSnapshot>("aihot:brief");
-      if (briefCache?.value) {
-        onlineCount += 1;
-        aiBriefLead = briefCache.value.daily?.lead || "";
-        aiBriefItems = (briefCache.value.items ?? []).slice(0, 3).map((item) => ({
-          title: item.title,
-          summary: item.summary,
-        }));
-      }
-    } catch {
-      // Non-fatal ambient cache read.
-    }
-
-    try {
-      const logs = await healthRepository.listDaily("", 7);
-      const latestSleep = logs.find((item) => item.sleepMinutes && item.sleepMinutes > 0);
-      if (latestSleep?.sleepMinutes) {
-        onlineCount += 1;
-        sleepLine = `最近睡眠 ${(latestSleep.sleepMinutes / 60).toFixed(1)}h`;
-      } else if (logs.some((item) => item.steps && item.steps > 0)) {
-        onlineCount += 1;
-        sleepLine = `最近步数 ${logs.find((item) => item.steps)?.steps ?? 0}`;
-      }
-    } catch {
-      // Non-fatal health summary read.
-    }
-
-    if (request === ambientRequest.current) {
-      setAmbient({ weatherLine, sleepLine, aiBriefLead, aiBriefItems, onlineCount });
-    }
-  }, [dashboardRepository, healthRepository]);
-
   const agent = useAsabaAgent({
     repositories,
+    provider: provider.settings,
     onDataCommitted: () => {
       void loadProjects();
       setProjectRevision((current) => current + 1);
@@ -275,62 +174,55 @@ export function AsabaShell({
     },
     onNotice: (message) => setNotice(message),
   });
+  const { confirmCard, selectSession } = agent;
+  const [input, setInput] = useAsabaComposerInput(agent.sessionId);
+  const heartbeat = useAsabaHeartbeat(activeNavTab === "sensors");
+  const mobileInbox = useAsabaMobileInbox();
+  const openHeartbeat = useEffectEvent(({ prompt, projectId }: AsabaHeartbeatOpen) => {
+    setTab("hub");
+    if (!prompt) return;
+    const project = projects.find(({ id }) => id === projectId);
+    const sessionId = project ? agent.openProjectSession(project) : agent.sessionId;
+    setInput((draft) => [draft.trimEnd(), prompt].filter(Boolean).join("\n\n"), sessionId);
+  });
+
+  useEffect(() => {
+    const subscription = listen<AsabaHeartbeatOpen>("asaba-v2-open-heartbeat", ({ payload }) => openHeartbeat(payload));
+    void subscription.catch(() => {});
+    return () => { void subscription.then((stop) => stop()).catch(() => {}); };
+  }, []);
 
   // Auto-refresh DeepSeek balance silently whenever a run finishes.
   useEffect(() => {
-    if (prevBusyRef.current && !agent.busy && hasDeepSeekKey) {
+    const previous = prevRunRef.current;
+    if (previous?.sessionId === agent.sessionId && previous.busy && !agent.busy && hasDeepSeekKey) {
       void refreshBalance(true);
     }
-    prevBusyRef.current = agent.busy;
-  }, [agent.busy, hasDeepSeekKey, refreshBalance]);
+    prevRunRef.current = { sessionId: agent.sessionId, busy: agent.busy };
+  }, [agent.sessionId, agent.busy, hasDeepSeekKey, refreshBalance]);
 
   // Listen for companion-pet handoff to commit repository writes cleanly inside main window.
   useEffect(() => {
-    const stopPromise = listen<{ actionId: string }>("asaba-v2-commit-action", ({ payload }) => {
+    const stopPromise = listen<{ actionId: string; editedPayload?: AsabaActionEdits }>("asaba-v2-commit-action", ({ payload }) => {
       if (!payload?.actionId) return;
       setTab("hub");
-      void agent.confirmCard(payload.actionId);
+      void confirmCard(payload.actionId, payload.editedPayload);
     });
     return () => {
       void stopPromise.then((stop) => stop());
     };
-  }, [agent]);
+  }, [confirmCard]);
+
+  useEffect(() => {
+    if (!companionConversation) return;
+    setTab("hub");
+    selectSession(companionConversation.sessionId);
+    onCompanionConversationHandled?.();
+  }, [companionConversation, onCompanionConversationHandled, selectSession]);
 
   useEffect(() => {
     void loadProjects();
-    void loadAmbient();
-    void asabaAgentApi.readProfile().then((text) => {
-      setProfileText(text);
-      setProfileLoaded(true);
-    }).catch(() => setProfileLoaded(true));
-  }, [loadAmbient, loadProjects, dataRevision]);
-
-  useEffect(() => {
-    if (!selectedProjectId) {
-      setSelectedProject(null);
-      return;
-    }
-    let active = true;
-    setProjectReadError(false);
-    void projectRepository.get(selectedProjectId).then((detail) => {
-      if (active) {
-        setSelectedProject(detail);
-        setProjectReadError(!detail);
-      }
-    }).catch(() => {
-      if (active) {
-        setSelectedProject(null);
-        setProjectReadError(true);
-      }
-    });
-    return () => { active = false; };
-  }, [projectRepository, selectedProjectId, dataRevision, projectRevision]);
-
-  useEffect(() => {
-    if (tab === "hub") {
-      streamEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-    }
-  }, [agent.runs.length, agent.toolActivities.length, tab]);
+  }, [loadProjects, dataRevision]);
 
   useEffect(() => {
     if (!notice) return;
@@ -342,13 +234,6 @@ export function AsabaShell({
     () => projects.filter((item) => item.status !== "completed"),
     [projects],
   );
-  const archivedProjects = useMemo(
-    () => projects.filter((item) => item.status === "completed"),
-    [projects],
-  );
-  const visibleProjects = projectView === "active" ? activeProjects : archivedProjects;
-  const pendingActions = useMemo(() => upcomingProjectActions(projects, localDate()), [projects]);
-
   const pinnedQuickLinks = useMemo(
     () => orderedQuickLinks(quickLinks).filter((item) => item.pinned).slice(0, 6),
     [quickLinks],
@@ -360,7 +245,7 @@ export function AsabaShell({
     setPatLine(next);
   }
 
-  const media = useAsabaComposerMedia(activeNavTab === "hub", agent.busy, setNotice);
+  const media = useAsabaComposerMedia(activeNavTab === "hub", agent.busy || agent.handingOff, setNotice, agent.sessionId, agent);
   const { receiveScreen } = media;
   useEffect(() => {
     if (!screenDraft) return;
@@ -372,7 +257,7 @@ export function AsabaShell({
 
   async function handleSend(customText?: string) {
     const text = (customText ?? input).trim();
-    if (!text || agent.busy || (!customText && media.capturing)) return;
+    if (!text || agent.busy || agent.handingOff || media.mounting || (!customText && media.capturing)) return false;
     const files = customText ? [] : media.files;
     if (!customText) {
       setInput("");
@@ -380,11 +265,55 @@ export function AsabaShell({
     }
     setTab("hub");
     setPatLine("");
-    const ok = await agent.send(text, files.map((file) => file.path));
+    const ok = await agent.send(text, files.map((file) => file.path), agent.sessionId);
     if (!ok && !customText) {
-      setInput(text);
+      setInput((current) => current || text);
       media.restore(files);
     }
+    return ok;
+  }
+
+  async function handleHeartbeatSend({ prompt, projectId }: AsabaHeartbeatItem) {
+    if (!prompt || agent.handingOff) return false;
+    const project = projects.find(({ id }) => id === projectId);
+    if (!project) return handleSend(prompt);
+    const sessionId = agent.openProjectSession(project);
+    if (agent.isSessionBusy(sessionId)) return false;
+    setPatLine("");
+    return agent.send(prompt, [], sessionId);
+  }
+
+  function projectChat(project: Pick<ProjectSummary, "id" | "title">, prompt: string, draft = false) {
+    const id = agent.openProjectSession(project);
+    setTab("hub");
+    setPatLine("");
+    if (draft) setInput(prompt, id);
+    else if (!agent.isSessionBusy(id)) void agent.send(prompt, [], id);
+  }
+
+  function askAboutProject(project: Pick<ProjectSummary, "id" | "title">, question: ProjectQuestion) {
+    projectChat(project, projectProgressPrompt(project, question));
+  }
+
+  function chatAboutInboxItem(title: string) {
+    const id = agent.newSession();
+    setTab("hub");
+    setPatLine("");
+    void agent.send(`我刚记了一条随想或待办：「${title}」。帮我一起理一理它。`, [], id);
+  }
+
+  function planProject() {
+    const id = agent.newSession();
+    setInput("我想新建一个项目，目标大概是：", id);
+    setTab("hub");
+  }
+
+  async function startGuidedProfileFill() {
+    setProfileOpen(false);
+    setTab("hub");
+    const id = agent.newSession();
+    const prompt = "帮我用轻松聊几句的方式梳理一下我的个人档案吧，先看看我现有档案，然后每次问 2–3 个具体好答的问题，聊完帮我整理成精简的 profile.md。";
+    if (!await agent.send(prompt, [], id)) setInput((draft) => draft || prompt, id);
   }
 
   async function handleVoiceToggle() {
@@ -405,62 +334,6 @@ export function AsabaShell({
       setNotice(err instanceof Error ? err.message : "本机语音暂不可用");
     } finally {
       setListening(false);
-    }
-  }
-
-  async function handleSaveProfile() {
-    setProfileSaving(true);
-    try {
-      await asabaAgentApi.writeProfile(profileText);
-      setProfileOpen(false);
-      setNotice("个人档案已保存，浅羽下次思考会自动参考。");
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : "保存档案失败");
-    } finally {
-      setProfileSaving(false);
-    }
-  }
-
-  async function handleArchiveProject(item: ProjectSummary) {
-    try {
-      await projectRepository.updateProjectStatus(item.id, "completed", "在浅羽中枢归档完成");
-      if (selectedProjectId === item.id) setSelectedProjectId(null);
-      await loadProjects();
-      onRepositoryChange?.();
-      setNotice(`「${item.title}」已移入已结束归档区。`);
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : "归档项目失败");
-    }
-  }
-
-  async function handleRestoreProject(item: ProjectSummary) {
-    try {
-      await projectRepository.updateProjectStatus(item.id, "active", "从归档区重新激活");
-      await loadProjects();
-      onRepositoryChange?.();
-      setNotice(`「${item.title}」已重新回到进行中列表。`);
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : "恢复项目失败");
-    }
-  }
-
-  async function handleDeleteProject(item: ProjectSummary) {
-    const ok = await confirmDialog({
-      title: `删除项目「${item.title}」？`,
-      description: "删除后该项目及其下的里程碑与行动记录将被移除，无法直接撤销。如果只是做完了，建议优先使用「归档」。",
-      confirmLabel: "确认删除",
-      cancelLabel: "取消",
-      tone: "danger",
-    });
-    if (!ok) return;
-    try {
-      await projectRepository.removeProject(item.id);
-      if (selectedProjectId === item.id) setSelectedProjectId(null);
-      await loadProjects();
-      onRepositoryChange?.();
-      setNotice(`已删除项目「${item.title}」。`);
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : "删除项目失败");
     }
   }
 
@@ -519,34 +392,35 @@ export function AsabaShell({
           {/* 4 Core Nav Views */}
           <nav className="asaba-v2-nav" aria-label="主导航">
             <Button
-              variant={activeNavTab === "hub" ? "primary" : "ghost"}
+              variant="ghost" aria-current={activeNavTab === "hub" ? "page" : undefined}
               className={`asaba-v2-nav-item${activeNavTab === "hub" ? " is-active" : ""}`}
               onClick={() => setTab("hub")}
             >
-              <span>✦ 浅羽对话中枢</span>
+              <span className="asaba-v2-nav-label"><span className="asaba-v2-nav-icon" aria-hidden="true">✦</span><span>浅羽对话中枢</span></span>
               <small>主页</small>
             </Button>
             <Button
-              variant={activeNavTab === "projects" ? "primary" : "ghost"}
+              variant="ghost" aria-current={activeNavTab === "projects" ? "page" : undefined}
               className={`asaba-v2-nav-item${activeNavTab === "projects" ? " is-active" : ""}`}
               onClick={() => setTab("projects")}
             >
-              <span>◈ 项目与行动</span>
+              <span className="asaba-v2-nav-label"><span className="asaba-v2-nav-icon" aria-hidden="true">◈</span><span>项目与行动</span></span>
               <small className="asaba-v2-nav-count">{activeProjects.length}</small>
             </Button>
             <Button
-              variant={activeNavTab === "memory" ? "primary" : "ghost"}
+              variant="ghost" aria-current={activeNavTab === "memory" ? "page" : undefined}
               className={`asaba-v2-nav-item${activeNavTab === "memory" ? " is-active" : ""}`}
-              onClick={() => { setNoteFocusId(null); setTab("memory"); }}
+              onClick={() => { setNoteRequest({ id: null }); setTab("memory"); }}
             >
-              <span>▤ 笔记与资料</span>
+              <span className="asaba-v2-nav-label"><span className="asaba-v2-nav-icon" aria-hidden="true">▤</span><span>笔记与资料</span></span>
+              {hasNoteDraft && <span className="asaba-v2-draft-dot" role="img" aria-label="有未保存的草稿" />}
             </Button>
             <Button
-              variant={activeNavTab === "sensors" ? "primary" : "ghost"}
+              variant="ghost" aria-current={activeNavTab === "sensors" ? "page" : undefined}
               className={`asaba-v2-nav-item${activeNavTab === "sensors" ? " is-active" : ""}`}
               onClick={() => setTab("sensors")}
             >
-              <span>◌ 快捷入口与工具</span>
+              <span className="asaba-v2-nav-label"><span className="asaba-v2-nav-icon" aria-hidden="true">◌</span><span>快捷入口与工具</span></span>
               <small>设置</small>
             </Button>
           </nav>
@@ -611,7 +485,7 @@ export function AsabaShell({
       </aside>
 
       {/* Right Main Editorial Canvas */}
-      <main className="asaba-v2-main">
+      <main className={`asaba-v2-main${activeNavTab === "hub" ? " asaba-v2-main--conversation" : ""}`}>
         {notice && (
           <div className="asaba-v2-toast" role="status">
             <span>{notice}</span>
@@ -626,7 +500,6 @@ export function AsabaShell({
               healthRepository={healthRepository} financeRepository={financeRepository}
               articleRepository={articleRepository} projectRepository={projectRepository}
               dataRevision={dataRevision} onOpenProject={(id) => {
-                setProjectView("active");
                 setSelectedProjectId(id);
                 setTab("projects");
               }}
@@ -636,301 +509,46 @@ export function AsabaShell({
           </Suspense>
         )}
 
-        {/* TAB 1: CONVERSATION HUB */}
         {!lifeView && tab === "hub" && (
-          <section className="asaba-v2-hub" ref={media.target}>
-            <header className="asaba-v2-page-head">
-              <div>
-                <h1>今天想让我帮你过滤或推进什么？</h1>
-                <p>读档案、查项目、联网筛选全部自动完成；只有写入项目、存笔记或派单改代码时才需一键确认。</p>
-              </div>
-              <div className="asaba-v2-head-actions">
-                <Button size="small" variant="ghost" onClick={() => setProfileOpen(true)}>
-                  个人档案
-                </Button>
-                <Button size="small" variant="ghost" disabled={pet.disabled} onClick={() => void pet.toggle()}>
-                  {pet.visible ? "收起桌宠" : "呼出桌宠"}
-                </Button>
-                <Button size="small" variant="secondary" disabled={agent.busy} onClick={agent.newSession}>
-                  新对话
-                </Button>
-              </div>
-            </header>
-
-            <div className="asaba-v2-stream">
-              {agent.runs.length === 0 ? (
-                <div className="asaba-v2-welcome">
-                  <article className="asaba-v2-card asaba-v2-brief-card">
-                    <div className="asaba-v2-card-head">
-                      <span className="asaba-v2-pill">今日静默速览</span>
-                      <span className="asaba-v2-card-meta">无需逐个打开旧模块</span>
-                    </div>
-                    <div className="asaba-v2-brief-grid">
-                      <div className="asaba-v2-soft-box">
-                        <span className="asaba-v2-soft-label">正在推进的项目</span>
-                        <p>{activeProjects.length > 0 ? activeProjects.slice(0, 2).map((p) => p.title).join(" · ") : "目前暂无进行中项目，随时让我帮你立项"}</p>
-                      </div>
-                      <div className="asaba-v2-soft-box">
-                        <span className="asaba-v2-soft-label">AI 资讯过滤</span>
-                        <p>{ambient.aiBriefLead || ambient.aiBriefItems[0]?.title || "暂未拉取今日早报，需要时直接问我就行"}</p>
-                      </div>
-                      <div className="asaba-v2-soft-box">
-                        <span className="asaba-v2-soft-label">天气与健康</span>
-                        <p>{ambient.weatherLine} · {ambient.sleepLine}</p>
-                      </div>
-                    </div>
-                  </article>
-
-                  <div className="asaba-v2-starters">
-                    <span className="asaba-v2-soft-label">直接试试这些真实场景</span>
-                    <div className="asaba-v2-starter-row">
-                      {STARTER_PROMPTS.map((item) => (
-                        <Button key={item.label} variant="secondary" size="small" onClick={() => void handleSend(item.text)}>
-                          {item.label}
-                        </Button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                agent.runs.map((run) => {
-                  const isCurrent = run.runId === agent.activeRunId;
-                  return (
-                    <div key={run.runId} className="asaba-v2-turn">
-                      <div className="asaba-v2-user-row">
-                        <div className="asaba-v2-user-bubble">{run.input}</div>
-                      </div>
-
-                      <div className="asaba-v2-reply-block">
-                        {isCurrent && agent.toolActivities.length > 0 && (
-                          <div className="asaba-v2-tool-pills">
-                            {agent.toolActivities.map((item, idx) => (
-                              <span key={`${item.tool}-${idx}`} className={`asaba-v2-tool-pill${item.done ? " is-done" : ""}`}>
-                                {item.done ? "✓" : "◌"} {item.label}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-
-                        {(run.assistantText || isCurrent || run.error) && (
-                          <article className="asaba-v2-card asaba-v2-assistant-card">
-                            {run.assistantText ? (
-                              <Suspense fallback={<p className="asaba-v2-prewrap">{run.assistantText}</p>}>
-                                <div className="asaba-v2-markdown">
-                                  <AiMarkdown>{run.assistantText}</AiMarkdown>
-                                </div>
-                              </Suspense>
-                            ) : isCurrent ? (
-                              <p className="asaba-v2-thinking-line">{agent.statusText || "浅羽正在思考与调用工具…"}</p>
-                            ) : null}
-                            {run.error && <p className="asaba-v2-error-line">{run.error}</p>}
-                          </article>
-                        )}
-
-                        {run.cards.map((card) => {
-                          const key = card.type === "worker_result" ? card.jobId : card.id;
-                          return (
-                            <AsabaActionCardView
-                              key={key}
-                              card={card}
-                              confirming={agent.confirmingId === key}
-                              onConfirm={agent.confirmCard}
-                              onOpenProjects={() => setTab("projects")}
-                            />
-                          );
-                        })}
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-
-              {agent.error && (
-                <div className="asaba-v2-error-banner" role="alert">
-                  <span>{agent.error}</span>
-                  <Button size="small" variant="ghost" onClick={() => agent.setError("")}>知道了</Button>
-                </div>
-              )}
-              <div ref={streamEndRef} />
-            </div>
-
-            <AsabaComposer media={media} busy={agent.busy} listening={listening} input={input} onInput={setInput}
-              onSend={() => void handleSend()} onCancel={() => void agent.cancel()} onVoice={() => void handleVoiceToggle()} />
-          </section>
+          <AsabaConversationHub agent={agent} media={media} activeProjects={activeProjects} ambient={ambient} onRefreshAmbient={() => void loadAmbient(true)} pet={pet} officialProvider={official}
+            input={input} listening={listening} onInput={setInput} onSend={(prompt) => void handleSend(prompt)}
+            onVoice={() => void handleVoiceToggle()} onOpenProfile={() => setProfileOpen(true)} onOpenProjects={() => setTab("projects")}
+            heartbeatItems={heartbeat.status?.inbox ?? []} onSendHeartbeat={handleHeartbeatSend}
+            onDismissHeartbeat={heartbeat.dismiss} onNotice={setNotice}
+            mobileInbox={mobileInbox.length > 0 ? <Suspense fallback={null}>
+              <AsabaMobileInboxDrawer items={mobileInbox} articles={articleRepository} attachments={attachmentRepository}
+                blocked={agent.busy || agent.handingOff} onNotice={setNotice} onNotesChanged={notesChanged}
+                onOrganize={(prompt, paths) => agent.send(prompt, paths, agent.newSession())} />
+            </Suspense> : null} />
         )}
 
-        {/* TAB 2: PROJECTS & ACTIONS (Active Only + Dedicated Archive & Delete) */}
-        {!lifeView && tab === "projects" && selectedProjectId && (
-          <Suspense fallback={<p role="status">正在打开项目详情…</p>}>
-            {selectedProject?.project.id === selectedProjectId ? (
-              <AsabaProjectPanel
-                key={selectedProjectId} detail={selectedProject} repository={projectRepository} articles={articleRepository}
-                revision={dataRevision + projectRevision} folder={folders.get(selectedProjectId)} agentBusy={agent.busy}
-                onChange={projectsChanged} onNotice={setNotice} onClose={() => setSelectedProjectId(null)}
-                onFolderChange={(folder) => updateFolder(selectedProjectId, folder)}
-                onAsk={() => void handleSend(projectProgressPrompt(selectedProject.project))}
-                onAnalyze={() => void handleSend(projectProgressPrompt(selectedProject.project, true))}
-                onOpenNote={(id) => { setNoteFocusId(id); setTab("memory"); }}
-              />
-            ) : (
-              <section className="asaba-v2-section">
-                <Button size="small" variant="ghost" onClick={() => setSelectedProjectId(null)}>← 返回项目列表</Button>
-                <p role="status">{projectReadError ? "无法读取项目详情。" : "正在打开项目详情…"}</p>
-              </section>
-            )}
+        {!lifeView && tab === "projects" && (
+          <Suspense fallback={<p role="status">正在打开项目与行动…</p>}>
+            <AsabaProjectsView projects={projects} repository={projectRepository} articles={articleRepository}
+              revision={dataRevision + projectRevision} selectedId={selectedProjectId} onSelect={setSelectedProjectId}
+              onChange={projectsChanged} onNotice={setNotice} onAsk={askAboutProject} onProjectChat={projectChat}
+              onChat={chatAboutInboxItem} onPlan={planProject} isAgentBusy={(id) => agent.isSessionBusy(projectSessionId(id))}
+              onOpenNote={(id) => { setNoteRequest({ id }); setTab("memory"); }} />
           </Suspense>
         )}
 
-        {!lifeView && tab === "projects" && !selectedProjectId && (
-          <section className="asaba-v2-section">
-            <header className="asaba-v2-page-head">
-              <div>
-                <h1>项目与行动</h1>
-                <p>默认只展示还在推进的项目；已结束项目收纳在归档区，支持随时重新激活或安全删除。</p>
-              </div>
-              <div className="asaba-v2-head-actions">
-                <div className="asaba-v2-segment">
-                  <Button
-                    size="small"
-                    variant={projectView === "active" ? "primary" : "ghost"}
-                    onClick={() => {
-                      setProjectView("active");
-                      setSelectedProjectId(null);
-                    }}
-                  >
-                    进行中 ({activeProjects.length})
-                  </Button>
-                  <Button
-                    size="small"
-                    variant={projectView === "archived" ? "primary" : "ghost"}
-                    onClick={() => {
-                      setProjectView("archived");
-                      setSelectedProjectId(null);
-                    }}
-                  >
-                    已结束归档 ({archivedProjects.length})
-                  </Button>
-                </div>
-                <Button
-                  size="small"
-                  variant="primary"
-                  onClick={() => {
-                    setTab("hub");
-                    setInput("我想新建一个项目，目标大概是：");
-                  }}
-                >
-                  让浅羽立项
-                </Button>
-              </div>
-            </header>
-
-            {projectView === "active" && pendingActions.length > 0 && (
-              <details className="asaba-v2-card asaba-v2-project-queue">
-                <summary>待推进 / 今日行动 · {pendingActions.length} 个项目</summary>
-                <ul>
-                  {pendingActions.map(({ project, task, dueToday }) => (
-                    <li key={task.id} className="asaba-v2-task-row">
-                      <div><strong>{task.title}</strong><small>{project.title}{task.dueDate ? ` · ${dueToday ? "到期" : "日期"} ${task.dueDate}` : ""}</small></div>
-                      <Button size="small" variant="ghost" onClick={() => setSelectedProjectId(project.id)}>查看项目</Button>
-                    </li>
-                  ))}
-                </ul>
-              </details>
-            )}
-            <div className="asaba-v2-projects-layout">
-              <div className="asaba-v2-project-grid">
-                {visibleProjects.length === 0 ? (
-                  <article className="asaba-v2-card asaba-v2-empty-card">
-                    <p>
-                      {projectView === "active"
-                        ? "目前没有进行中的项目。去「浅羽对话中枢」聊一个模糊想法，她会帮你整理成清晰路线。"
-                        : "归档区目前是空的。已完成的项目点击「归档」后会收纳到这里。"}
-                    </p>
-                  </article>
-                ) : (
-                  visibleProjects.map((item) => (
-                    <article
-                      key={item.id}
-                      className="asaba-v2-card asaba-v2-project-card"
-                    >
-                      <div className="asaba-v2-card-head">
-                        <span className="asaba-v2-pill">
-                          {item.status === "active" ? "推进中" : item.status === "paused" ? "暂停" : "已归档"}
-                        </span>
-                        <span className="asaba-v2-card-meta">
-                          {item.openTaskCount + item.completedTaskCount > 0
-                            ? `${item.completedTaskCount}/${item.openTaskCount + item.completedTaskCount} 行动`
-                            : "待拆分行动"}
-                        </span>
-                      </div>
-                      <h3 className="asaba-v2-card-title">{item.title}</h3>
-                      <p className="asaba-v2-card-summary">{item.outcome || "暂无目标说明"}</p>
-                      {folders.has(item.id) && (
-                        <p className="asaba-v2-card-meta asaba-v2-folder-path" title={folders.get(item.id) || undefined}>
-                          {folders.get(item.id) || "未绑定本地文件夹"}
-                        </p>
-                      )}
-                      {projectView === "active" && (
-                        <div className="asaba-v2-soft-box">
-                          <span className="asaba-v2-soft-label">下一步</span>
-                          <p>{item.nextTask?.title || "暂无明确下一步，可以问浅羽"}</p>
-                        </div>
-                      )}
-                      <div className="asaba-v2-card-actions">
-                        <Button size="small" variant="secondary" onClick={() => setSelectedProjectId(item.id)}>
-                          查看详情
-                        </Button>
-                        {projectView === "active" ? (
-                          <>
-                            <Button
-                              size="small"
-                              variant="ghost"
-                              disabled={agent.busy}
-                              onClick={() => void handleSend(projectProgressPrompt(item))}
-                            >
-                              问浅羽
-                            </Button>
-                            <Button size="small" variant="ghost" onClick={() => void handleArchiveProject(item)}>
-                              归档
-                            </Button>
-                          </>
-                        ) : (
-                          <Button size="small" variant="ghost" onClick={() => void handleRestoreProject(item)}>
-                            重新激活
-                          </Button>
-                        )}
-                        <Button size="small" variant="danger" onClick={() => void handleDeleteProject(item)}>
-                          删除
-                        </Button>
-                      </div>
-                    </article>
-                  ))
-                )}
-              </div>
-
-            </div>
-          </section>
-        )}
-
-        {!lifeView && tab === "memory" && (
-          <Suspense fallback={<p role="status">正在打开笔记与资料…</p>}>
-            <AsabaNotesPane initialNoteId={noteFocusId} repository={articleRepository} attachmentRepository={attachmentRepository}
-              projects={projects} revision={dataRevision + projectRevision} onChanged={notesChanged} onNotice={setNotice} onOpenProfile={() => setProfileOpen(true)} />
-          </Suspense>
+        {notesMounted && (
+          <div className="asaba-notes-tab" hidden={Boolean(lifeView) || tab !== "memory"}>
+            <Suspense fallback={<p role="status">正在打开笔记与资料…</p>}>
+              <AsabaNotesPane noteRequest={noteRequest} repository={articleRepository} attachmentRepository={attachmentRepository}
+                projects={projects} revision={dataRevision + projectRevision} onChanged={notesChanged} onNotice={setNotice}
+                onDraftPresenceChange={setHasNoteDraft} onOpenProfile={() => setProfileOpen(true)} />
+            </Suspense>
+          </div>
         )}
 
         {/* TAB 4: QUICK LINKS, ENTERTAINMENT, BALANCE & SETTINGS */}
         {!lifeView && tab === "sensors" && (
-          <section className="asaba-v2-section">
+          <section className="asaba-v2-section asaba-v2-settings-section">
             <header className="asaba-v2-page-head">
               <div>
                 <h1>快捷入口与工具</h1>
-                <p>整理常用网址，配置 AI 服务商与数据备份。</p>
-              </div>
-              <div className="asaba-v2-head-actions">
-                <Button size="small" variant="secondary" onClick={() => setProfileOpen(true)}>
-                  ✦ 编辑个人档案
-                </Button>
+                <p>常用网址、AI 服务、外部工具与数据安全，都在这里。</p>
               </div>
             </header>
 
@@ -942,15 +560,24 @@ export function AsabaShell({
               <div className="asaba-v2-sensors-grid">
                 <Suspense fallback={<p role="status">正在打开模型设置…</p>}>
                   <AsabaModelCard key={provider.settings.apiBaseUrl} provider={provider} onNotice={setNotice} />
+                  <AsabaImageSearchCard onNotice={setNotice} />
+                  <AsabaMcpSettingsCard onNotice={setNotice} />
+                  <AsabaMobileBridgeCard onNotice={setNotice} />
                 </Suspense>
 
                 {/* Ambient Sensors & Legacy Fallback */}
                 <article className="asaba-v2-card asaba-v2-sensor-card">
-                  <div className="asaba-v2-card-head">
-                    <span className="asaba-v2-pill">后台传感器与数据安全</span>
-                    <span className="asaba-v2-card-meta">原有数据 100% 保留</span>
-                  </div>
+                  <header className="asaba-v2-card-head">
+                    <h2 className="asaba-v2-card-title">浅羽与数据安全</h2>
+                    <span className="asaba-v2-pill asaba-v2-pill--blush">♡ 原有数据 100% 保留</span>
+                  </header>
                   <div className="asaba-v2-sensor-rows">
+                    <div className="asaba-v2-ambient-row">
+                      <span>个人档案</span>
+                      <Button size="small" variant="secondary" onClick={() => setProfileOpen(true)}>编辑档案</Button>
+                    </div>
+                    <AsabaHeartbeatSetting status={heartbeat.status} unavailable={heartbeat.unavailable}
+                      onSetEnabled={heartbeat.setEnabled} onNotice={setNotice} />
                     <div className="asaba-v2-ambient-row"><span>本地天气缓存</span><strong>{ambient.weatherLine}</strong></div>
                     <div className="asaba-v2-ambient-row"><span>健康与小米手环</span><strong>{ambient.sleepLine}</strong></div>
                     <div className="asaba-v2-ambient-row"><span>AI 资讯早报</span><strong>{ambient.aiBriefItems.length > 0 ? `已缓存 ${ambient.aiBriefItems.length} 条` : "待刷新"}</strong></div>
@@ -979,41 +606,8 @@ export function AsabaShell({
         )}
       </main>
 
-      {/* On-Demand Personal Profile Modal */}
-      {profileOpen && (
-        <div className="asaba-v2-modal-backdrop" role="presentation" onClick={() => setProfileOpen(false)}>
-          <section
-            className="asaba-v2-card asaba-v2-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-label="编辑个人档案"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <header className="asaba-v2-card-head">
-              <div>
-                <span className="asaba-v2-pill">关于我 · profile.md</span>
-                <p className="asaba-v2-card-meta" style={{ marginTop: 4 }}>
-                  不用频繁改动；填好学历、技术栈、求职方向和生活偏好，浅羽每次对话都会自动参考。
-                </p>
-              </div>
-              <Button size="small" variant="ghost" iconOnly aria-label="关闭档案弹窗" onClick={() => setProfileOpen(false)}>×</Button>
-            </header>
-            <textarea
-              className="asaba-v2-profile-editor"
-              rows={13}
-              value={profileText}
-              onChange={(e) => setProfileText(e.target.value)}
-              placeholder="# 个人档案&#10;&#10;## 背景&#10;- 在读专业与核心技术栈&#10;&#10;## 近期目标&#10;- 毕业论文、明年求职方向&#10;&#10;## 偏好&#10;- 回答简短直接，调研给 Top 3 精选和理由"
-            />
-            <footer className="asaba-v2-card-actions" style={{ justifyContent: "flex-end" }}>
-              <Button size="small" variant="ghost" onClick={() => setProfileOpen(false)}>取消</Button>
-              <Button size="small" variant="primary" disabled={profileSaving || !profileLoaded} onClick={() => void handleSaveProfile()}>
-                {profileSaving ? "保存中…" : "保存个人档案"}
-              </Button>
-            </footer>
-          </section>
-        </div>
-      )}
+      <AsabaProfileModal open={profileOpen} onClose={() => setProfileOpen(false)} onNotice={setNotice}
+        onGuidedFill={() => void startGuidedProfileFill()} />
     </div>
   );
 }

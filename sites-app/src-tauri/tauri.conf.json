@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "个人工作台",
+  "productName": "浅羽",
   "version": "2.0.0",
   "identifier": "com.muyuxiaoluo.life-strategy-library",
   "build": {
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "个人工作台",
+        "title": "浅羽（Asaba）",
         "width": 1280,
         "height": 850,
         "minWidth": 900,

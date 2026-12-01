@@ -6,6 +6,7 @@ import type {
 import type { AttentionSource } from "../asaba-attention";
 import type { AsabaPersistedRef } from "../asaba-agent-types";
 import type { AttachmentRepository } from "./attachment-repository";
+import type { AsabaNoteView } from "../../desktop/v2/asabaNoteTaxonomy";
 import {
   ArticleRepositoryError,
   sortArticles,
@@ -66,37 +67,56 @@ export async function executeSqliteCreateWithReceipt(
   statements: SqliteStatement[],
   target: AsabaPersistedRef,
   receipt: SqliteCreateReceipt,
+  projectUpdatedAt?: string,
+) {
+  const table = { project: "projects", task: "project_tasks", note: "articles" }[target.type];
+  return executeSqliteWriteWithReceipt(database, [
+    {
+      sql: `SELECT json_extract(CASE WHEN EXISTS (SELECT 1 FROM ${table} WHERE id=?) THEN 'entity already exists' ELSE '{}' END, '$')`,
+      bindValues: [target.id],
+    },
+    ...statements,
+  ], target, receipt, projectUpdatedAt);
+}
+
+export async function executeSqliteWriteWithReceipt(
+  database: SqliteDatabase,
+  statements: SqliteStatement[],
+  target: AsabaPersistedRef,
+  receipt: SqliteCreateReceipt,
+  projectUpdatedAt?: string,
 ) {
   if (receipt.reference.type !== target.type || receipt.reference.id !== target.id) {
     throw new Error("写入回执与资料库目标不匹配。");
   }
-  const table = { project: "projects", task: "project_tasks", note: "articles" }[target.type];
   const key = "asaba_agent_action:" + receipt.actionId;
+  const revisionKey = "asaba_agent_project_revision:" + receipt.actionId;
   const value = JSON.stringify({ type: target.type, id: target.id });
   try {
     await executeSqliteTransaction(database, [
       { sql: "INSERT INTO app_meta(key,value) VALUES (?,?)", bindValues: [key, value] },
-      {
-        sql: "SELECT json_extract(CASE WHEN EXISTS (SELECT 1 FROM " + table +
-          " WHERE id=?) THEN 'entity already exists' ELSE '{}' END, '$')",
-        bindValues: [target.id],
-      },
+      ...(projectUpdatedAt === undefined ? [] : [{
+        sql: "INSERT INTO app_meta(key,value) VALUES (?,?)", bindValues: [revisionKey, projectUpdatedAt],
+      }]),
       ...statements,
     ]);
+    return projectUpdatedAt;
   } catch (error) {
     const [committed] = await database.select<{ value: string }>("SELECT value FROM app_meta WHERE key=?", [key]);
     if (committed?.value !== value) throw error;
+    if (projectUpdatedAt !== undefined) {
+      const [revision] = await database.select<{ value: string }>("SELECT value FROM app_meta WHERE key=?", [revisionKey]);
+      return revision?.value;
+    }
   }
 }
 
 export type ArticleSummaryFilter = {
-  view?: "unclassified" | "sources";
+  view?: AsabaNoteView;
   project?: { id: string; title: string };
   tag?: string;
 };
 
-const sourceArticleCondition = "collection = 'sources' OR type = '外部资料'";
-const summaryTagsJson = "CASE WHEN json_valid(tags_json) THEN CASE WHEN json_type(tags_json) = 'array' THEN tags_json ELSE '[]' END ELSE '[]' END";
 
 type ArticleRow = {
   id: string;
@@ -171,6 +191,7 @@ const articleColumns = `
   confidence, source_json, review_date, summary, next_action, body,
   version, device_id, sync_status, deleted_at
 `;
+const articleSummaryColumns = articleColumns.replace("body,", "");
 
 function parseStringList(value: string) {
   try {
@@ -399,59 +420,32 @@ export class SqliteArticleRepository implements SyncCapableArticleRepository {
     try {
       await this.initialize();
       await this.mutationQueue;
-      const safeLimit = Number.isSafeInteger(limit) ? Math.min(200, Math.max(1, limit)) : 50;
-      const safeOffset = Number.isSafeInteger(offset) ? Math.max(0, offset) : 0;
-      const search = query.trim();
-      const conditions = ["deleted_at IS NULL"];
-      const bindings: SqliteValue[] = [];
-      if (search && this.ftsAvailable && !/[\u3400-\u9fff]/u.test(search) && Array.from(search).length >= 3) {
-        conditions.push("id IN (SELECT id FROM articles_fts WHERE articles_fts MATCH ?)");
-        bindings.push('"' + search.replaceAll('"', '""') + '"');
-      } else if (search) {
-        const like = "%" + search.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_") + "%";
-        const columns = ["title", "summary", "tags_json", "project", "category", "body"];
-        conditions.push("(" + columns.map((column) => column + " LIKE ? ESCAPE '\\'").join(" OR ") + ")");
-        bindings.push(...columns.map(() => like));
-      }
-      if (filter.view === "sources") conditions.push("(" + sourceArticleCondition + ")");
-      if (filter.view === "unclassified") {
-        conditions.push("NOT (" + sourceArticleCondition + ")");
-        conditions.push("(trim(category) IN ('', 'uncategorized', '未分类', '未归类') OR branch = '待分类')");
-      }
-      if (filter.project) {
-        const { id, title } = filter.project;
-        conditions.push("((? != '' AND project_id = ?) OR (project_id = '' AND ? != '' AND project = ?))");
-        bindings.push(id, id, title, title);
-      }
-      if (filter.tag) {
-        conditions.push("EXISTS (SELECT 1 FROM json_each(" + summaryTagsJson + ") WHERE type = 'text' AND trim(value) = ?)");
-        bindings.push(filter.tag);
-      }
-      const columns = articleColumns.replace("body,", "'' AS body,");
-      const rows = await this.database.select<ArticleRow>(
-        "SELECT " + columns + " FROM articles WHERE " + conditions.join(" AND ") + " ORDER BY updated_at DESC, id LIMIT ? OFFSET ?",
-        [...bindings, safeLimit, safeOffset],
-      );
-      return rows.map(rowToArticle);
+      const { summaryPage } = await import("./sqlite-note-gallery");
+      const rows = await summaryPage<Omit<ArticleRow, "body">>(this.database, articleSummaryColumns,
+        { limit, offset, query, filter, ftsAvailable: this.ftsAvailable });
+      return rows.map((row) => rowToArticle({ ...row, body: "" }));
     } catch (error) {
       throw new ArticleRepositoryError("读取笔记摘要失败", "read_failed", error);
+    }
+  }
+
+  async listCategoryPreviewSummaries(perCategory = 6): Promise<Partial<Record<AsabaNoteView, StoredArticle[]>>> {
+    try {
+      await this.initialize();
+      await this.mutationQueue;
+      const { categoryPreviewSummaries } = await import("./sqlite-note-gallery");
+      return await categoryPreviewSummaries<Omit<ArticleRow, "body">>(this.database, articleSummaryColumns,
+        (row) => rowToArticle({ ...row, body: "" }), perCategory);
+    } catch (error) {
+      throw new ArticleRepositoryError("读取笔记分类摘要失败", "read_failed", error);
     }
   }
 
   async listSummaryFacets() {
     await this.initialize();
     await this.mutationQueue;
-    const [projects, tagRows] = await Promise.all([
-      this.database.select<{ id: string; title: string }>(
-        "SELECT DISTINCT project_id AS id, project AS title FROM articles WHERE deleted_at IS NULL AND (project_id != '' OR project != '')",
-      ),
-      this.database.select<{ tag: string }>(
-        "SELECT trim(value) AS tag FROM articles, json_each(" + summaryTagsJson + ")" +
-        " WHERE articles.deleted_at IS NULL AND json_each.type = 'text' AND trim(value) != ''" +
-        " GROUP BY trim(value) ORDER BY count(DISTINCT articles.id) DESC, tag LIMIT 12",
-      ),
-    ]);
-    return { projects, tags: tagRows.map(({ tag }) => tag) };
+    const { summaryFacets } = await import("./sqlite-note-gallery");
+    return summaryFacets(this.database);
   }
 
   async get(id: string): Promise<StoredArticle | null> {
@@ -481,13 +475,14 @@ export class SqliteArticleRepository implements SyncCapableArticleRepository {
     }));
   }
 
-  async listProjectArticleSummaries(projectId: string): Promise<StoredArticle[]> {
+  async listProjectArticleSummaries(projectId: string, projectTitle = ""): Promise<StoredArticle[]> {
     await this.initialize();
     await this.mutationQueue;
     const summaries = articleColumns.replace("body,", "'' AS body,");
     const rows = await this.database.select<ArticleRow>(
-      `SELECT ${summaries} FROM articles WHERE project_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC, id`,
-      [projectId],
+      `SELECT ${summaries} FROM articles WHERE deleted_at IS NULL
+       AND (project_id = ?1 OR (project_id = '' AND ?2 != '' AND project = ?2)) ORDER BY updated_at DESC, id`,
+      [projectId, projectTitle],
     );
     return rows.map(rowToArticle);
   }

@@ -13,9 +13,11 @@ const pageStyleLayers = {
   "notes-final.css": "notes", "avatar-settings.css": "avatar",
   "note-editor.css": "editor", "focus-tools.css": "focus",
   "work-observer.css": "observer", "global-planning.css": "planning",
-  "asaba-shell.css": "asaba",
 };
-const isUnregisteredStyle = (value) => /\/styles\/.*\.css$/.test(value) && !pageStyleLayers[path.basename(value)];
+const asabaStyleFiles = ["styles/asaba-shell.css", "v2/asaba-sessions.css", "v2/asaba-notes.css", "v2/asaba-projects.css", "v2/asaba-visuals.css"];
+const isAsabaStyle = (value) => asabaStyleFiles.some((file) => value.endsWith(`/${file}`));
+const isUnregisteredStyle = (value) => /\/styles\/.*\.css$/.test(value)
+  && !pageStyleLayers[path.basename(value)] && !isAsabaStyle(value);
 
 // Parse JSX rather than matching tag text: handlers may contain `>` and multiline expressions.
 export function inspectComponent(source, relative) {
@@ -57,10 +59,16 @@ export function inspectComponent(source, relative) {
   return issues;
 }
 
-export function inspectStyleEntry(source) {
+export function inspectStyleEntry(source, entry) {
   const issues = [];
-  if (!/@layer\s+pages,\s*visual,\s*controls\s*;/.test(source)) issues.push("样式层必须按 pages、visual、controls 排序，确保公共控件不被页面覆盖。");
+  const desktop = entry === "desktop.css";
+  const order = desktop ? /@layer\s+pages,\s*visual,\s*controls,\s*asaba\s*;/ : /@layer\s+pages,\s*visual,\s*controls\s*;/;
+  if (!order.test(source)) issues.push(`样式层必须按 ${desktop ? "pages、visual、controls、asaba" : "pages、visual、controls"} 排序。`);
   for (const match of source.matchAll(/@import\s+"([^\"]+)"([^;]*);/g)) {
+    if (isAsabaStyle(match[1])) {
+      if (!desktop || match[2].trim()) issues.push(`${match[1]} 已声明 asaba 层，须由桌面入口或对应页面直接导入。`);
+      continue;
+    }
     const expected = match[1].endsWith("/controls.css") ? "controls" : match[1].endsWith("/visual-system.css") ? "visual" : "pages";
     const nested = expected === "pages" && /layer\(pages\.[\w-]+\)/.test(match[2]);
     const registered = pageStyleLayers[path.basename(match[1])] && !match[2].trim();
@@ -97,8 +105,13 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       violations.push(`${file}: 页面样式必须包在已登记的 pages.${layer} 子层内。`);
     }
   }
+  for (const file of asabaStyleFiles) {
+    const source = await readFile(path.join(desktopRoot, file), "utf8");
+    if (!source.trim().startsWith("@layer asaba {")) violations.push(`${file}: 浅羽样式必须包在 asaba 层内。`);
+  }
   for (const entry of ["desktop.css", "capture-entry.css", "wealth-entry.css", "notes-entry.css"]) {
-    violations.push(...inspectStyleEntry(await readFile(path.join(desktopRoot, entry), "utf8")).map((issue) => `${entry}: ${issue}`));
+    const source = entry === "desktop.css" ? desktopEntry : await readFile(path.join(desktopRoot, entry), "utf8");
+    violations.push(...inspectStyleEntry(source, entry).map((issue) => `${entry}: ${issue}`));
   }
   if (violations.length) {
     console.error(["UI primitive check failed:", ...violations.map((item) => `- ${item}`)].join("\n"));
