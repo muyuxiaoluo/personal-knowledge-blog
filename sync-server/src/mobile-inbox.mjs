@@ -165,6 +165,8 @@ const assets = new Map([
   ["/mobile/app.mjs", ["app.mjs", "text/javascript; charset=utf-8"]],
   ["/mobile/style.css", ["style.css", "text/css; charset=utf-8"]],
   ["/mobile/manifest.json", ["manifest.json", "application/manifest+json; charset=utf-8"]],
+  ["/mobile/icon-192.png", ["icon-192.png", "image/png"]],
+  ["/mobile/icon-512.png", ["icon-512.png", "image/png"]],
 ]);
 
 export async function serveMobile(pathname, response, sendJson) {

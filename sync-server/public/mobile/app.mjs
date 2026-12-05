@@ -1,6 +1,9 @@
 const APP = "/mobile/";
-const SHELL = [APP, APP + "app.mjs", APP + "style.css", APP + "manifest.json"];
-const CACHE = "asaba-mobile-shell-v1";
+const SHELL = [APP, ...["app.mjs", "style.css", "manifest.json", "icon-192.png", "icon-512.png"].map((file) => APP + file)];
+const CACHE = "asaba-mobile-shell-v2";
+const SHARE_CACHE = "asaba-mobile-share-v1";
+const SHARE_META = APP + "__shared_meta__";
+const SHARE_IMAGE = APP + "__shared_image__";
 
 if (typeof document === "undefined") {
   self.addEventListener("install", (event) => {
@@ -13,11 +16,36 @@ if (typeof document === "undefined") {
   });
   self.addEventListener("fetch", (event) => {
     const url = new URL(event.request.url);
-    if (event.request.method !== "GET" || url.origin !== self.location.origin || !SHELL.includes(url.pathname)) return;
+    if (url.origin !== self.location.origin) return;
+    if (event.request.method === "POST" && url.pathname === APP + "share-target") {
+      event.respondWith(receiveShare(event.request));
+      return;
+    }
+    if (event.request.method !== "GET" || !SHELL.includes(url.pathname)) return;
     event.respondWith(fetch(event.request).catch(() => caches.open(CACHE).then((cache) => cache.match(url.pathname))));
   });
 } else {
   start();
+}
+
+function withShareCache(action) {
+  const perform = async () => action(await caches.open(SHARE_CACHE));
+  return navigator.locks ? navigator.locks.request(SHARE_CACHE, perform) : perform();
+}
+
+async function receiveShare(request) {
+  const form = await request.formData();
+  const meta = Object.fromEntries(["title", "text", "url"].map((key) => {
+    const value = form.get(key);
+    return [key, typeof value === "string" ? value : ""];
+  }));
+  const image = form.getAll("image").find((value) => value instanceof File && value.size > 0 && value.type.startsWith("image/"));
+  await withShareCache(async (cache) => {
+    if (image) await cache.put(SHARE_IMAGE, new Response(image));
+    else await cache.delete(SHARE_IMAGE);
+    await cache.put(SHARE_META, Response.json(meta));
+  });
+  return Response.redirect(new URL(APP + "?shared=1", request.url), 303);
 }
 
 function start() {
@@ -178,6 +206,7 @@ function start() {
       $("login").reset();
       renderSession();
       select("capture");
+      await consumeShared();
     });
   });
   $("logout").addEventListener("click", () => {
@@ -223,6 +252,44 @@ function start() {
     } finally {
       URL.revokeObjectURL(objectUrl);
     }
+  }
+
+  async function consumeShared() {
+    if (!session || !("caches" in window)) return;
+    const shared = await withShareCache(async (cache) => {
+      const meta = await cache.match(SHARE_META);
+      const image = await cache.match(SHARE_IMAGE);
+      if (!session) return null;
+      await Promise.all([cache.delete(SHARE_META), cache.delete(SHARE_IMAGE)]);
+      return { meta, image };
+    });
+    if (!shared || !session) return;
+    if (new URLSearchParams(location.search).has("shared")) history.replaceState(null, "", APP);
+    if (!shared.meta && !shared.image) return;
+
+    const { title = "", text = "", url = "" } = shared.meta ? await shared.meta.json() : {};
+    const message = [...new Set([title, text, url].map((value) => value.trim()).filter(Boolean))].join("\n");
+    const request = ++photoRequest;
+    let result = null;
+    let imageFailed = false;
+    if (shared.image) {
+      try { result = await compress(await shared.image.blob()); }
+      catch { imageFailed = true; }
+    }
+    if (!session || request !== photoRequest) return;
+    const form = $("deposit");
+    if (message) {
+      form.elements.namedItem("text").value = message;
+      captureId = null;
+    }
+    if (result) {
+      setPhoto(result);
+      form.elements.namedItem("kind").value = "meal";
+    } else if (!shared.image && (url.trim() || /https?:\/\/\S+/i.test(message))) {
+      form.elements.namedItem("kind").value = "link";
+    }
+    if (imageFailed) notice("分享的图片无法读取，请重新选择。");
+    else if (result || message) notice("已接收分享内容，确认后点击投递");
   }
 
   for (const id of ["camera", "photo"]) $(id).addEventListener("change", async (event) => {
@@ -394,6 +461,9 @@ function start() {
   });
 
   renderSession();
-  if (session) select("capture");
+  if (session) {
+    select("capture");
+    void consumeShared().catch(() => notice("暂时无法读取分享内容。"));
+  }
   if ("serviceWorker" in navigator) void navigator.serviceWorker.register(APP + "app.mjs", { type: "module" }).catch(() => {});
 }

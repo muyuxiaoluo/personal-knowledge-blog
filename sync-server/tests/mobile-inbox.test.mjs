@@ -8,11 +8,10 @@ import { createHash } from "node:crypto";
 import { createSyncServer } from "../src/app.mjs";
 import { SyncDatabase } from "../src/database.mjs";
 
-test("mobile deposit tokens stay write-only and preserve deduplicated images through maintenance", async (t) => {
+async function startMobileServer(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "asaba-mobile-test-"));
   const database = new SyncDatabase(path.join(directory, "test.sqlite3"));
   const owner = database.ensureOwner("owner", "fixture-mobile-password");
-  database.ensureOwner("second", "fixture-mobile-password");
   const server = createSyncServer({ database, authSecret: "fixture-secret-more-than-thirty-two-bytes", logger: { error() {} } });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(async () => {
@@ -31,6 +30,12 @@ test("mobile deposit tokens stay write-only and preserve deduplicated images thr
     assert.equal(response.status, 200);
     return { Authorization: "Bearer " + (await response.json()).accessToken };
   };
+  return { database, owner, server, base, request, login };
+}
+
+test("mobile deposit tokens stay write-only and preserve deduplicated images through maintenance", async (t) => {
+  const { database, owner, server, request, login } = await startMobileServer(t);
+  database.database.prepare("INSERT INTO users(username,password_hash,created_at,updated_at) SELECT ?,password_hash,created_at,updated_at FROM users ORDER BY id LIMIT 1").run("second");
   const bearer = await login("owner");
   const other = await login("second");
   const created = await request("/v4/inbox/tokens", "POST", { label: "快捷指令" }, bearer);
@@ -84,6 +89,12 @@ test("mobile deposit tokens stay write-only and preserve deduplicated images thr
   const page = await request("/mobile/");
   assert.equal(page.status, 200);
   assert.match(await page.text(), /浅羽轻助手/);
+  for (const asset of ["/mobile/", "/mobile/manifest.json", "/mobile/app.mjs"]) {
+    const head = await request(asset, "HEAD");
+    assert.equal(head.status, 200);
+    assert.ok(Number(head.headers.get("content-length")) > 0);
+    assert.equal(await head.text(), "");
+  }
   for (const rawPath of ["/mobile/../src/index.mjs", "/mobile/%2e%2e/src/index.mjs"]) {
     const status = await new Promise((resolve, reject) => {
       http.get({ hostname: "127.0.0.1", port: server.address().port, path: rawPath }, (response) => {
@@ -93,4 +104,63 @@ test("mobile deposit tokens stay write-only and preserve deduplicated images thr
     });
     assert.equal(status, 404);
   }
+});
+
+test("MacroDroid can deposit a form with a generated client ID and an intact notification", async (t) => {
+  const { base, request, login } = await startMobileServer(t);
+  const bearer = await login("owner");
+  const created = await request("/v4/inbox/tokens", "POST", { label: "MacroDroid" }, bearer);
+  assert.equal(created.status, 201);
+  const { token } = await created.json();
+  const text = '支付给"午餐 & 茶饮"\n实付 ¥29.50 + 优惠 ¥5';
+  const response = await fetch(base + "/v4/inbox/items", {
+    method: "POST",
+    headers: { "X-Inbox-Token": token },
+    body: new URLSearchParams({ text, app: "支付应用", title: "支付通知", meta: '{"channel":"notifications"}' }),
+  });
+  assert.equal(response.status, 201);
+  const receipt = await response.json();
+  assert.deepEqual(Object.keys(receipt).sort(), ["clientId", "id"]);
+  assert.match(receipt.clientId, /^[a-f0-9-]{36}$/);
+  const { items } = await (await request("/v4/inbox/items", "GET", undefined, bearer)).json();
+  assert.equal(items.length, 1);
+  assert.equal(items[0].id, receipt.id);
+  assert.equal(items[0].clientId, receipt.clientId);
+  assert.equal(items[0].text, text);
+  assert.equal(items[0].kind, "note");
+  assert.equal(items[0].source, "macrodroid");
+  assert.deepEqual(items[0].meta, { channel: "notifications", app: "支付应用", title: "支付通知" });
+});
+
+test("mobile PWA serves a share target and PNG install icons", async (t) => {
+  const { base, request } = await startMobileServer(t);
+  const response = await request("/mobile/manifest.json");
+  assert.equal(response.status, 200);
+  const manifest = await response.json();
+  assert.deepEqual(manifest.share_target, {
+    action: "/mobile/share-target",
+    method: "POST",
+    enctype: "multipart/form-data",
+    params: {
+      title: "title", text: "text", url: "url",
+      files: [{ name: "image", accept: ["image/jpeg", "image/png", "image/webp", "image/*"] }],
+    },
+  });
+  assert.equal(manifest.icons.length, 2);
+  for (const [index, size] of [192, 512].entries()) {
+    const src = `/mobile/icon-${size}.png`;
+    assert.deepEqual(manifest.icons[index], { src, sizes: `${size}x${size}`, type: "image/png", purpose: "any" });
+    const icon = await request(src);
+    assert.equal(icon.status, 200);
+    assert.equal(icon.headers.get("content-type"), "image/png");
+    const bytes = Buffer.from(await icon.arrayBuffer());
+    assert.equal(bytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+    assert.equal(bytes.readUInt32BE(16), size);
+    assert.equal(bytes.readUInt32BE(20), size);
+  }
+  const fallback = await fetch(base + manifest.share_target.action, {
+    method: "POST", redirect: "manual", body: new FormData(),
+  });
+  assert.equal(fallback.status, 303);
+  assert.equal(fallback.headers.get("location"), "/mobile/");
 });

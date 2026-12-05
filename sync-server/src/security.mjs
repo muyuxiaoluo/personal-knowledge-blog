@@ -152,10 +152,10 @@ function derivePasswordAsync(password, salt, length, options) {
 }
 
 function assertPassword(password) {
-  if (typeof password !== "string" || password.length < 12) {
-    throw new Error("密码至少需要 12 个字符");
+  if (typeof password !== "string" || password.length < 6) {
+    throw new Error("密码至少需要 6 个字符");
   }
-  if (Buffer.byteLength(password, "utf8") > 512) {
+  if (password.length > 32) {
     throw new Error("密码过长");
   }
 }

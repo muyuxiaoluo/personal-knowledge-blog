@@ -177,7 +177,7 @@ test("authenticates and synchronizes article changes", async (context) => {
     },
     body: JSON.stringify({
       currentPassword: "a-secure-test-password",
-      newPassword: "too-short",
+      newPassword: "short",
     }),
   });
   assert.equal(shortPassword.status, 400);

@@ -10,7 +10,7 @@ import { createSyncServer } from "../src/app.mjs";
 test("v4 reuses authentication, isolates v3/account data and rejects plaintext, replay mutation and wrong pairing", async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "private-v4-test-"));
   const database = new SyncDatabase(path.join(directory, "server.db"));
-  database.ensureOwner("owner", "test-password-private-v4"); database.ensureOwner("other", "test-password-private-v4");
+  database.ensureOwner("owner", "test-password-private-v4"); database.database.prepare("INSERT INTO users(username,password_hash,created_at,updated_at) SELECT ?,password_hash,created_at,updated_at FROM users ORDER BY id LIMIT 1").run("other");
   const logs = []; const server = createSyncServer({ database, authSecret: "test-secret-private-v4-long-enough-12345678", logger: { error: (...args) => logs.push(args) } });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(async () => { await new Promise(resolve => server.close(resolve)); database.close(); fs.rmSync(directory, { recursive: true, force: true }); });

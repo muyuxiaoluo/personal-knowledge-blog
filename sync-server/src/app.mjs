@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
-import { ClientInputError } from "./database.mjs";
+import { ClientInputError, AccountConflictError } from "./database.mjs";
 import { issueAccessToken, verifyAccessToken } from "./security.mjs";
 import * as mobile from "./mobile-inbox.mjs";
 import { allowMobileChat, handleMobileChat, mobileChatConfig } from "./mobile-chat.mjs";
@@ -46,8 +46,13 @@ export function createSyncServer({
     const url = new URL(request.url || "/", "http://localhost");
     try {
       const rawPath = (request.url || "/").split("?", 1)[0];
-      if (request.method === "GET" && (rawPath === "/mobile" || rawPath.startsWith("/mobile/"))) {
+      if (["GET", "HEAD"].includes(request.method) && (rawPath === "/mobile" || rawPath.startsWith("/mobile/"))) {
         await mobile.serveMobile(rawPath, response, sendJson);
+        return;
+      }
+      if (request.method === "POST" && rawPath === "/mobile/share-target") {
+        request.resume();
+        response.writeHead(303, { Location: "/mobile/" }).end();
         return;
       }
       if (request.method === "GET" && ["/v1/health", "/v3/health"].includes(url.pathname)) {
@@ -123,7 +128,11 @@ export function createSyncServer({
           sendJson(response, 401, { error: "登录已过期或投递口令无效。" });
           return;
         }
-        const { created, item } = mobile.submitItem(database, Number(userId), await readJson(request, mobile.MAX_INBOX_REQUEST_BYTES));
+        const contentType = request.headers["content-type"]?.toLowerCase();
+        const body = contentType?.startsWith("application/x-www-form-urlencoded")
+          ? await readInboxForm(request)
+          : await readJson(request, mobile.MAX_INBOX_REQUEST_BYTES);
+        const { created, item } = mobile.submitItem(database, Number(userId), body);
         // A write-only token receives an idempotent receipt even when the client ID already exists.
         sendJson(response, created ? 201 : 200, writeOnly ? { id: item.id, clientId: item.clientId } : item);
         return;
@@ -244,6 +253,14 @@ export function createSyncServer({
         return;
       }
 
+      if (request.method === "POST" && url.pathname === "/v1/auth/update-account") {
+        const body = await readJson(request);
+        if (!isRecord(body)) throw new ClientInputError("账户请求格式不正确。");
+        const currentPassword = validateText(body.currentPassword, "当前密码", 1, 512, true);
+        const changed = await database.updateAccount(Number(user.sub), currentPassword, body);
+        sendJson(response, changed ? 200 : 400, changed || { error: "当前密码不正确。" });
+        return;
+      }
       if (
         request.method === "POST" &&
         url.pathname === "/v1/auth/change-password"
@@ -268,6 +285,10 @@ export function createSyncServer({
         const status = error instanceof RequestTooLargeError ? 413 : error instanceof ClientInputError || error instanceof SyntaxError ? 400 : 500;
         if (status === 500) logger.error("private_request_failed");
         sendJson(response, status, { error: "私人同步请求未完成，请检查恢复码、网络和客户端版本。" });
+        return;
+      }
+      if (error instanceof AccountConflictError) {
+        sendJson(response, 409, { error: error.message });
         return;
       }
       if (error instanceof ClientInputError || error instanceof SyntaxError) {
@@ -300,6 +321,32 @@ function authenticate(request, secret, database) {
 }
 
 async function readJson(request, limit = maxBodyBytes) {
+  const body = await readBodyText(request, limit);
+  return body === "" ? {} : JSON.parse(body);
+}
+
+async function readInboxForm(request) {
+  const fields = new URLSearchParams(await readBodyText(request, mobile.MAX_INBOX_REQUEST_BYTES));
+  const rawMeta = fields.get("meta")?.trim();
+  let meta = {};
+  if (rawMeta) {
+    try { meta = JSON.parse(rawMeta); }
+    catch { throw new ClientInputError("投递附加信息须为 JSON 对象。"); }
+    if (!isRecord(meta)) throw new ClientInputError("投递附加信息须为 JSON 对象。");
+  }
+  for (const key of ["app", "title"]) {
+    if (fields.has(key)) meta[key] = fields.get(key);
+  }
+  return {
+    clientId: fields.get("clientId") || randomUUID(),
+    kind: fields.get("kind") || "note",
+    source: fields.get("source") || "macrodroid",
+    text: fields.get("text") ?? "",
+    meta,
+  };
+}
+
+async function readBodyText(request, limit) {
   if (limit !== maxBodyBytes && Number(request.headers["content-length"]) > limit) {
     request.resume();
     throw new RequestTooLargeError();
@@ -315,8 +362,7 @@ async function readJson(request, limit = maxBodyBytes) {
     }
     chunks.push(chunk);
   }
-  if (!chunks.length) return {};
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 function sendJson(response, status, value) {
@@ -422,7 +468,7 @@ function validatePasswordChange(body) {
     512,
     true,
   );
-  const newPassword = validateText(body.newPassword, "新密码", 12, 512, true);
+  const newPassword = validateText(body.newPassword, "新密码", 6, 128, true);
   return { currentPassword, newPassword };
 }
 

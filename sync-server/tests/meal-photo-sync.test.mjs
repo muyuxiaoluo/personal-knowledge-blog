@@ -10,7 +10,7 @@ import { createSyncServer } from "../src/app.mjs";
 test("photo HTTP endpoint authenticates, requires pairing, limits pages and isolates users and old text clients", async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "photo-http-"));
   const database = new SyncDatabase(path.join(directory, "fixture.sqlite3"));
-  database.ensureOwner("owner", "photo-fixture-password"); database.ensureOwner("other", "photo-fixture-password");
+  database.ensureOwner("owner", "photo-fixture-password"); database.database.prepare("INSERT INTO users(username,password_hash,created_at,updated_at) SELECT ?,password_hash,created_at,updated_at FROM users ORDER BY id LIMIT 1").run("other");
   const server = createSyncServer({ database, authSecret: "photo-fixture-secret-with-at-least-32-characters" });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(async () => {

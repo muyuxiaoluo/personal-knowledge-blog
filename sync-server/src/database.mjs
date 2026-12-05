@@ -182,9 +182,9 @@ export class SyncDatabase {
   ensureOwner(username, password) {
     const existing = this.database
       .prepare(
-        "SELECT id, username, auth_version FROM users WHERE username = ? LIMIT 1",
+        "SELECT id, username, auth_version FROM users ORDER BY id ASC LIMIT 1",
       )
-      .get(username);
+      .get();
     if (existing) return toAuthenticatedUser(existing);
     if (!password) {
       throw new Error(
@@ -223,9 +223,19 @@ export class SyncDatabase {
   }
 
   async changePassword(userId, currentPassword, nextPassword) {
+    return Boolean(await this.updateAccount(userId, currentPassword, { newPassword: nextPassword }));
+  }
+
+  async updateAccount(userId, currentPassword, { newUsername, newPassword }) {
+    if (newUsername === undefined && newPassword === undefined) throw new ClientInputError("请填写新用户名或新密码。");
+    if (newUsername !== undefined) {
+      if (typeof newUsername !== "string" || !/^[A-Za-z0-9_.-]{2,32}$/.test(newUsername.trim())) throw new ClientInputError("用户名须为 2–32 位字母、数字、_、- 或 .。");
+      newUsername = newUsername.trim();
+    }
+    if (newPassword !== undefined && (typeof newPassword !== "string" || newPassword.length < 6 || newPassword.length > 32)) throw new ClientInputError("新密码须为 6–32 位。");
     const user = this.database
       .prepare(
-        "SELECT id, password_hash FROM users WHERE id = ? LIMIT 1",
+        "SELECT id, username, password_hash, auth_version FROM users WHERE id = ? LIMIT 1",
       )
       .get(userId);
     if (
@@ -237,13 +247,18 @@ export class SyncDatabase {
     const now = new Date().toISOString();
     this.database.exec("BEGIN IMMEDIATE");
     try {
-      this.database
+      if (this.database.prepare("SELECT id FROM users WHERE username = ? AND id != ?").get(newUsername ?? user.username, userId)) throw new AccountConflictError("用户名已被使用。");
+      const result = this.database
         .prepare(
           `UPDATE users
-           SET password_hash = ?, updated_at = ?, auth_version = auth_version + 1
-           WHERE id = ?`,
+           SET username = ?, password_hash = ?, updated_at = ?, auth_version = auth_version + 1
+           WHERE id = ? AND auth_version = ?`,
         )
-        .run(hashPassword(nextPassword), now, userId);
+        .run(newUsername ?? user.username, newPassword === undefined ? user.password_hash : hashPassword(newPassword), now, userId, user.auth_version);
+      if (!result.changes) {
+        this.database.exec("ROLLBACK");
+        return false;
+      }
       this.database
         .prepare("UPDATE refresh_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL")
         .run(now, userId);
@@ -252,7 +267,7 @@ export class SyncDatabase {
       this.database.exec("ROLLBACK");
       throw error;
     }
-    return true;
+    return { username: newUsername ?? user.username, changed: true };
   }
 
   isTokenCurrent(userId, authVersion) {
@@ -1253,3 +1268,4 @@ function parseCursor(value) {
 }
 
 export class ClientInputError extends Error {}
+export class AccountConflictError extends ClientInputError {}

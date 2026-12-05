@@ -1,0 +1,185 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/main_scroll"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/mist"
+    android:fillViewport="true">
+
+    <LinearLayout style="@style/Widget.Asaba.CardContent">
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:layout_marginBottom="16dp"
+            android:accessibilityHeading="true"
+            android:text="@string/app_name"
+            android:textAppearance="?attr/textAppearanceHeadlineMedium"
+            android:textColor="@color/ink" />
+
+        <com.google.android.material.card.MaterialCardView style="@style/Widget.Asaba.Card">
+            <LinearLayout style="@style/Widget.Asaba.CardContent">
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/take_meal_photo"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/take_meal_photo" />
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/pick_meal_photo"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/pick_meal_photo" />
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/quick_note"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/quick_note" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <com.google.android.material.card.MaterialCardView style="@style/Widget.Asaba.Card">
+            <LinearLayout style="@style/Widget.Asaba.CardContent">
+                <TextView style="@style/Widget.Asaba.Heading" android:text="@string/auto_expense" />
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/auto_expense_help"
+                    android:textColor="@color/muted_ink" />
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/notification_switch"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:saveEnabled="false"
+                    android:text="@string/capture_notifications" />
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/notification_settings"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/notification_settings" />
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/manage_packages"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/manage_packages" />
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/sms_switch"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:saveEnabled="false"
+                    android:text="@string/capture_bank_sms" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <com.google.android.material.card.MaterialCardView style="@style/Widget.Asaba.Card">
+            <LinearLayout style="@style/Widget.Asaba.CardContent">
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/server_toggle"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/server_settings" />
+                <TextView
+                    android:id="@+id/server_summary"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/muted_ink" />
+                <LinearLayout
+                    android:id="@+id/server_fields"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+                    <com.google.android.material.textfield.TextInputLayout
+                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:hint="@string/server_address">
+                        <com.google.android.material.textfield.TextInputEditText
+                            android:id="@+id/server_address"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:inputType="textUri"
+                            android:singleLine="true" />
+                    </com.google.android.material.textfield.TextInputLayout>
+                    <com.google.android.material.textfield.TextInputLayout
+                        android:id="@+id/token_field"
+                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:hint="@string/write_token">
+                        <com.google.android.material.textfield.TextInputEditText
+                            android:id="@+id/write_token"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:importantForAutofill="no"
+                            android:inputType="textPassword"
+                            android:saveEnabled="false"
+                            android:singleLine="true" />
+                    </com.google.android.material.textfield.TextInputLayout>
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/save_config"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/save" />
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/test_connection"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/test_connection" />
+                    <TextView
+                        android:id="@+id/config_feedback"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:accessibilityLiveRegion="polite"
+                        android:textColor="@color/muted_ink" />
+                </LinearLayout>
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <com.google.android.material.card.MaterialCardView style="@style/Widget.Asaba.Card">
+            <LinearLayout style="@style/Widget.Asaba.CardContent">
+                <TextView style="@style/Widget.Asaba.Heading" android:text="@string/history" />
+                <LinearLayout
+                    android:id="@+id/history_rows"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical" />
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/clear_history"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/clear_history" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <com.google.android.material.card.MaterialCardView style="@style/Widget.Asaba.Card">
+            <LinearLayout style="@style/Widget.Asaba.CardContent">
+                <View android:layout_width="24dp" android:layout_height="3dp"
+                    android:layout_marginBottom="8dp" android:background="@color/moon_gold" />
+                <TextView style="@style/Widget.Asaba.Heading" android:text="@string/xiaomi_setup" />
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:lineSpacingExtra="5dp"
+                    android:text="@string/xiaomi_steps"
+                    android:textColor="@color/muted_ink" />
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/open_app_settings"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/open_app_settings" />
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+    </LinearLayout>
+</ScrollView>

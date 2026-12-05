@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="mist">#F4F7FC</color>
+    <color name="card">#FFFFFF</color>
+    <color name="iris_blue">#3F6FD8</color>
+    <color name="moon_gold">#D4A24C</color>
+    <color name="ink">#18223A</color>
+    <color name="muted_ink">#4C5973</color>
+    <color name="card_outline">#DEE6F4</color>
+
+    <style name="Theme.AsabaCapture" parent="Theme.Material3.Light.NoActionBar">
+        <item name="colorPrimary">@color/iris_blue</item>
+        <item name="colorOnPrimary">@color/card</item>
+        <item name="colorSecondary">@color/moon_gold</item>
+        <item name="colorOnSecondary">@color/ink</item>
+        <item name="colorSurface">@color/card</item>
+        <item name="colorOnSurface">@color/ink</item>
+        <item name="colorOnSurfaceVariant">@color/muted_ink</item>
+        <item name="colorOutline">@color/card_outline</item>
+        <item name="android:windowBackground">@color/mist</item>
+        <item name="android:statusBarColor">@color/mist</item>
+        <item name="android:navigationBarColor">@color/mist</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+
+    <style name="Widget.Asaba.Card" parent="Widget.Material3.CardView.Outlined">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_marginBottom">12dp</item>
+        <item name="cardBackgroundColor">@color/card</item>
+        <item name="strokeColor">@color/card_outline</item>
+    </style>
+
+    <style name="Widget.Asaba.CardContent" parent="">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:orientation">vertical</item>
+        <item name="android:padding">16dp</item>
+    </style>
+
+    <style name="Widget.Asaba.Heading" parent="">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_marginBottom">8dp</item>
+        <item name="android:textAppearance">?attr/textAppearanceTitleMedium</item>
+        <item name="android:textColor">@color/ink</item>
+        <item name="android:accessibilityHeading">true</item>
+    </style>
+</resources>
