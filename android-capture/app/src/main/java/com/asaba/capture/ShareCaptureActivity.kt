@@ -36,6 +36,14 @@ abstract class CaptureComposerActivity : AppCompatActivity() {
             finish()
             return
         }
+        val isBill = (this is QuickCaptureActivity && intent.action == Intent.ACTION_VIEW) ||
+            intent.type in BillFile.pickerTypes || intent.type == "application/octet-stream"
+        val isMeal = intent.type?.startsWith("image/") == true
+        if (!isBill && !isMeal) {
+            Toast.makeText(this, R.string.unsupported_capture, Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
         clientId = savedInstanceState?.getString("clientId") ?: UUID.randomUUID().toString()
         setContentView(R.layout.activity_capture)
         applyCaptureInsets(findViewById(R.id.capture_scroll))
@@ -45,22 +53,14 @@ abstract class CaptureComposerActivity : AppCompatActivity() {
         val text = findViewById<TextInputEditText>(R.id.capture_text)
         val field = findViewById<TextInputLayout>(R.id.capture_field)
         val submit = findViewById<MaterialButton>(R.id.submit_capture)
-        val isBill = intent.action == Intent.ACTION_VIEW || intent.type in BillFile.pickerTypes || intent.type == "application/octet-stream"
-        val isMeal = !isBill && intent.type?.startsWith("image/") == true
         val attachment = if (intent.action == Intent.ACTION_VIEW) {
             intent.data
-        } else if (isMeal || isBill) {
+        } else {
             IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
                 ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
-        } else {
-            null
         }
-        title.text = when {
-            isBill -> "传账单"
-            isMeal -> "记一餐"
-            else -> "随手记一笔"
-        }
-        field.hint = getString(if (isMeal || isBill) R.string.optional_note else R.string.note_content)
+        title.text = if (isBill) "传账单" else "记一餐"
+        field.hint = getString(R.string.optional_note)
         if (savedInstanceState == null && !isBill) text.setText(intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString().orEmpty())
 
         var billName: String? = null
@@ -77,8 +77,7 @@ abstract class CaptureComposerActivity : AppCompatActivity() {
                     field.error = if (error is IllegalArgumentException) error.message else "无法读取账单，请重新选择文件。"
                 }
             }
-        }
-        if (isMeal) {
+        } else {
             submit.isEnabled = false
             lifecycleScope.launch {
                 val thumbnail = withContext(Dispatchers.IO) {
@@ -96,7 +95,7 @@ abstract class CaptureComposerActivity : AppCompatActivity() {
 
         submit.setOnClickListener {
             val body = listOfNotNull(billName, text.text.toString().trim().takeIf { it.isNotEmpty() }).joinToString("\n")
-            val kind = if (isBill) "bill" else if (isMeal) "meal" else "note"
+            val kind = if (isBill) "bill" else "meal"
             submit.isEnabled = false
             field.error = null
             lifecycleScope.launch {

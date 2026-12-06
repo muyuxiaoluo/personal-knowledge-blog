@@ -36,49 +36,6 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:text="@string/pick_meal_photo" />
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/quick_note"
-                    style="@style/Widget.Material3.Button.TextButton"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="@string/quick_note" />
-            </LinearLayout>
-        </com.google.android.material.card.MaterialCardView>
-
-        <com.google.android.material.card.MaterialCardView style="@style/Widget.Asaba.Card">
-            <LinearLayout style="@style/Widget.Asaba.CardContent">
-                <TextView style="@style/Widget.Asaba.Heading" android:text="@string/auto_expense" />
-                <TextView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="@string/auto_expense_help"
-                    android:textColor="@color/muted_ink" />
-                <com.google.android.material.materialswitch.MaterialSwitch
-                    android:id="@+id/notification_switch"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:minHeight="48dp"
-                    android:saveEnabled="false"
-                    android:text="@string/capture_notifications" />
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/notification_settings"
-                    style="@style/Widget.Material3.Button.OutlinedButton"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="@string/notification_settings" />
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/manage_packages"
-                    style="@style/Widget.Material3.Button.TextButton"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="@string/manage_packages" />
-                <com.google.android.material.materialswitch.MaterialSwitch
-                    android:id="@+id/sms_switch"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:minHeight="48dp"
-                    android:saveEnabled="false"
-                    android:text="@string/capture_bank_sms" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

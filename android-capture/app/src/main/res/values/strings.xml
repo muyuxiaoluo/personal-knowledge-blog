@@ -1,16 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">浅羽随手寄</string>
-    <string name="send_bill">传账单</string>
+    <string name="send_bill">传微信/支付宝账单</string>
     <string name="take_meal_photo">拍一餐</string>
-    <string name="pick_meal_photo">选图记餐</string>
-    <string name="quick_note">随手记一笔</string>
-    <string name="auto_expense">自动记账</string>
-    <string name="capture_notifications">支付通知</string>
-    <string name="notification_settings">打开系统通知授权</string>
-    <string name="manage_packages">管理应用白名单</string>
-    <string name="capture_bank_sms">银行动账短信</string>
-    <string name="auto_expense_help">符合规则的消费通知和短信会自动投递到浅羽。</string>
+    <string name="pick_meal_photo">从相册选餐食</string>
     <string name="server_settings">服务器与只写口令</string>
     <string name="server_address">https:// 服务器地址</string>
     <string name="write_token">只写口令</string>
@@ -24,6 +17,6 @@
     <string name="open_app_settings">打开本应用系统详情</string>
     <string name="photo_preview">餐食图片预览</string>
     <string name="optional_note">备注（可选）</string>
-    <string name="note_content">要投递的文字</string>
+    <string name="unsupported_capture">请选择账单文件或餐食图片。</string>
     <string name="submit_capture">投递到浅羽</string>
 </resources>

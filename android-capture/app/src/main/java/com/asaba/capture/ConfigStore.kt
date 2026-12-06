@@ -19,18 +19,6 @@ internal class ConfigStore(context: Context) {
     val baseUrl: String get() = prefs.getString("base_url", "").orEmpty()
     val hasToken: Boolean get() = prefs.contains("token_ciphertext")
 
-    var notificationsEnabled: Boolean
-        get() = prefs.getBoolean("capture_notifications", false)
-        set(value) { prefs.edit().putBoolean("capture_notifications", value).apply() }
-
-    var bankSmsEnabled: Boolean
-        get() = prefs.getBoolean("capture_bank_sms", false)
-        set(value) { prefs.edit().putBoolean("capture_bank_sms", value).apply() }
-
-    var allowedPackages: Set<String>
-        get() = prefs.getStringSet("allowed_packages", ExpenseFilter.appNames.keys).orEmpty().toSet()
-        set(value) { prefs.edit().putStringSet("allowed_packages", value).apply() }
-
     fun savedConfig(): InboxConfig = synchronized(cryptoLock) { resolve(baseUrl, "") }
 
     fun resolve(address: String, newToken: String): InboxConfig {

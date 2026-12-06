@@ -30,7 +30,10 @@ internal data class InboxRecord(
     val run: Int = 0,
     val hidden: Boolean = false,
 ) {
-    val summary: String get() = text.ifBlank { "餐食图片" }.limitCodePoints(160)
+    val summary: String get() {
+        val content = text.ifBlank { "餐食图片" }
+        return content.substring(0, content.offsetByCodePoints(0, minOf(160, content.codePointCount(0, content.length))))
+    }
 
     fun toJson() = JSONObject().put("clientId", clientId).put("kind", kind).put("text", text)
         .put("hasImage", attachmentMime == "image/jpeg").put("attachmentMime", attachmentMime ?: JSONObject.NULL)
