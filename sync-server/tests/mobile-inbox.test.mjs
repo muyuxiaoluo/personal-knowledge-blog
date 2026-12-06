@@ -106,6 +106,34 @@ test("mobile deposit tokens stay write-only and preserve deduplicated images thr
   }
 });
 
+test("the inbox accepts spreadsheet bills and rejects wrong signatures and mixed attachment kinds", async (t) => {
+  const { request, login, database } = await startMobileServer(t);
+  const bearer = await login("owner");
+  const { token } = await (await request("/v4/inbox/tokens", "POST", { label: "账单" }, bearer)).json();
+  const writeOnly = { "X-Inbox-Token": token };
+  const body = { clientId: "bill-xlsx", kind: "bill", source: "shortcut", text: "微信账单.xlsx",
+    imageBase64: Buffer.from("504b0304", "hex").toString("base64"),
+    imageMimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" };
+  const created = await request("/v4/inbox/items", "POST", body, writeOnly);
+  assert.equal(created.status, 201);
+  const { id } = await created.json();
+  const { items: [bill] } = await (await request("/v4/inbox/items", "GET", undefined, bearer)).json();
+  assert.equal(bill.kind, "bill");
+  assert.equal(bill.imageMimeType, body.imageMimeType);
+  assert.equal(database.database.prepare("SELECT kind FROM mobile_inbox_items WHERE id = ?").get(id).kind, "note");
+  const blob = await request(`/v3/blobs/${bill.blobSha256}`, "GET", undefined, bearer);
+  assert.deepEqual(Buffer.from(await blob.arrayBuffer()), Buffer.from(body.imageBase64, "base64"));
+  assert.equal((await request(`/v4/inbox/items/${id}/ack`, "POST", { status: "ingested" }, bearer)).status, 200);
+
+  for (const invalid of [
+    { imageMimeType: "image/png", imageBase64: "iVBORw0KGgo=" },
+    { imageBase64: "d3Jvbmc=" },
+    { imageMimeType: undefined, imageBase64: undefined },
+    { imageMimeType: "text/csv", imageBase64: "YQBi" },
+    { kind: "meal" },
+  ]) assert.equal((await request("/v4/inbox/items", "POST", { ...body, ...invalid, clientId: "invalid" }, writeOnly)).status, 400);
+});
+
 test("MacroDroid can deposit a form with a generated client ID and an intact notification", async (t) => {
   const { base, request, login } = await startMobileServer(t);
   const bearer = await login("owner");

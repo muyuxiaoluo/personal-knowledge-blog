@@ -7,7 +7,12 @@ import { ClientInputError } from "./database.mjs";
 export const MAX_SNAPSHOT_BYTES = 64 * 1024;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 export const MAX_INBOX_REQUEST_BYTES = Math.ceil(MAX_IMAGE_BYTES / 3) * 4 + 64 * 1024;
-const kinds = new Set(["meal", "expense", "note", "link"]);
+const kinds = new Set(["meal", "expense", "note", "link", "bill"]);
+const billTypes = new Map([
+  ["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", (bytes) => bytes.subarray(0, 4).equals(Buffer.from("504b0304", "hex"))],
+  ["application/vnd.ms-excel", (bytes) => bytes.subarray(0, 4).equals(Buffer.from("d0cf11e0", "hex"))],
+  ["text/csv", (bytes) => bytes.length > 0 && !bytes.includes(0)],
+]);
 const sources = new Set(["pwa", "macrodroid", "shortcut"]);
 const statuses = new Set(["pending", "ingested", "archived"]);
 const hash = (value) => createHash("sha256").update(value).digest("hex");
@@ -29,30 +34,37 @@ function text(value, label, max, allowEmpty = false) {
 }
 
 function view(row) {
+  const meta = JSON.parse(row.meta_json);
+  const billMime = meta.__billMime;
+  const isBill = row.kind === "note" && row.blob_sha256 && billTypes.has(billMime);
+  if (isBill) delete meta.__billMime;
   return {
-    id: row.id, clientId: row.client_id, kind: row.kind, text: row.text, meta: JSON.parse(row.meta_json),
-    blobSha256: row.blob_sha256, imageMimeType: row.image_mime_type, source: row.source,
+    id: row.id, clientId: row.client_id, kind: isBill ? "bill" : row.kind, text: row.text, meta,
+    blobSha256: row.blob_sha256, imageMimeType: isBill ? billMime : row.image_mime_type, source: row.source,
     status: row.status, desktopRef: row.desktop_ref, createdAt: row.created_at, ingestedAt: row.ingested_at,
   };
 }
 
-function decodeImage(base64, mime) {
-  if (base64 === undefined && mime === undefined) return null;
+function decodeAttachment(base64, mime, isBill) {
+  const billValidator = billTypes.get(mime);
+  if (isBill && !billValidator) throw new ClientInputError("账单须附带 XLSX、XLS 或 CSV 文件。");
+  if (!isBill && base64 === undefined && mime === undefined) return null;
   if (typeof base64 !== "string" || !base64 || base64.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4
     || base64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) {
-    throw new ClientInputError("图片 Base64 无效或超过 8 MiB。");
+    throw new ClientInputError("附件 Base64 无效或超过 8 MiB。");
   }
   const bytes = Buffer.from(base64, "base64");
-  const magic = mime === "image/jpeg" ? bytes.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))
+  const magic = isBill ? billValidator(bytes)
+    : mime === "image/jpeg" ? bytes.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))
     : mime === "image/png" ? bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))
     : mime === "image/webp" && bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP";
   if (!magic || bytes.length > MAX_IMAGE_BYTES || bytes.toString("base64") !== base64) {
-    throw new ClientInputError("图片须为不超过 8 MiB 的 JPEG、PNG 或 WebP。");
+    throw new ClientInputError(isBill ? "账单文件格式无效或超过 8 MiB。" : "图片须为不超过 8 MiB 的 JPEG、PNG 或 WebP。");
   }
   return bytes;
 }
 
-function saveImage(database, userId, bytes, mime) {
+function saveAttachment(database, userId, bytes, mime) {
   const sha256 = hash(bytes);
   const target = database.blobPath(sha256);
   if (!fs.existsSync(target)) {
@@ -77,14 +89,19 @@ export function submitItem(database, userId, body) {
   if (existing) return { created: false, item: view(existing) };
   if (!kinds.has(body.kind) || !sources.has(body.source)) throw new ClientInputError("投递分类或来源无效。");
   const message = text(body.text ?? "", "投递正文", 8000, true);
-  const meta = JSON.stringify(record(body.meta ?? {}, "投递附加信息"));
+  const isBill = body.kind === "bill";
+  const bytes = decodeAttachment(body.imageBase64, body.imageMimeType, isBill);
+  const fields = { ...record(body.meta ?? {}, "投递附加信息") };
+  // The existing SQLite CHECK only permits legacy kinds. Persist the bill discriminator in metadata.
+  if (isBill) fields.__billMime = body.imageMimeType;
+  else delete fields.__billMime;
+  const meta = JSON.stringify(fields);
   if (Buffer.byteLength(meta) > 4096) throw new ClientInputError("投递附加信息超过 4096 字节。");
-  const bytes = decodeImage(body.imageBase64, body.imageMimeType);
   if (!message.trim() && !bytes) throw new ClientInputError("请填写正文或附上一张图片。");
-  const sha256 = bytes ? saveImage(database, userId, bytes, body.imageMimeType) : null;
+  const sha256 = bytes ? saveAttachment(database, userId, bytes, body.imageMimeType) : null;
   database.database.prepare(`INSERT INTO mobile_inbox_items
     (id,user_id,client_id,kind,text,meta_json,blob_sha256,source,created_at) VALUES (?,?,?,?,?,?,?,?,?)`)
-    .run(randomUUID(), userId, clientId, body.kind, message, meta, sha256, body.source, now());
+    .run(randomUUID(), userId, clientId, isBill ? "note" : body.kind, message, meta, sha256, body.source, now());
   return { created: true, item: view(select.get(userId, clientId)) };
 }
 

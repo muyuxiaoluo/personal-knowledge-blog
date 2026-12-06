@@ -23,7 +23,7 @@ internal data class InboxRecord(
     val clientId: String,
     val kind: String,
     val text: String,
-    val hasImage: Boolean,
+    val attachmentMime: String?,
     val createdAt: String = Instant.now().toString(),
     val status: String = "pending",
     val error: String? = null,
@@ -33,12 +33,14 @@ internal data class InboxRecord(
     val summary: String get() = text.ifBlank { "餐食图片" }.limitCodePoints(160)
 
     fun toJson() = JSONObject().put("clientId", clientId).put("kind", kind).put("text", text)
-        .put("hasImage", hasImage).put("createdAt", createdAt).put("run", run).put("hidden", hidden)
+        .put("hasImage", attachmentMime == "image/jpeg").put("attachmentMime", attachmentMime ?: JSONObject.NULL)
+        .put("createdAt", createdAt).put("run", run).put("hidden", hidden)
         .put("summary", summary).put("status", status).put("error", error ?: JSONObject.NULL)
 
     companion object {
         fun fromJson(json: JSONObject) = InboxRecord(
-            json.getString("clientId"), json.getString("kind"), json.getString("text"), json.getBoolean("hasImage"),
+            json.getString("clientId"), json.getString("kind"), json.getString("text"),
+            json.opt("attachmentMime") as? String ?: "image/jpeg".takeIf { json.optBoolean("hasImage") },
             json.getString("createdAt"), json.getString("status"),
             if (json.isNull("error")) null else json.getString("error"), json.getInt("run"), json.getBoolean("hidden"),
         )
@@ -48,31 +50,38 @@ internal data class InboxRecord(
 internal class InboxQueue(private val context: Context) {
     private val journal = AtomicFile(File(context.filesDir, "inbox-history.json"))
 
-    fun enqueue(kind: String, text: String, image: Uri? = null, clientId: String = UUID.randomUUID().toString()) {
-        require(text.isNotBlank() || image != null) { "请填写正文或附上一张图片。" }
+    fun enqueue(kind: String, text: String, attachment: Uri? = null, clientId: String = UUID.randomUUID().toString(), billName: String? = null) {
+        require(text.isNotBlank() || attachment != null) { "请填写正文或选择附件。" }
+        require(kind != "bill" || (attachment != null && billName != null)) { "请选择账单文件。" }
         require(text.codePointCount(0, text.length) <= 8000) { "正文最多 8000 字。" }
-        val stagedPhoto = if (image != null) File.createTempFile("meal-", ".tmp", context.cacheDir) else null
+        val staged = if (attachment != null) File.createTempFile("attachment-", ".tmp", context.cacheDir) else null
         val record = try {
-            if (image != null && stagedPhoto != null) ImageCompressor.writeJpeg(context.contentResolver, image, stagedPhoto)
+            val mime = if (attachment == null || staged == null) null else if (kind == "bill") {
+                val input = context.contentResolver.openInputStream(attachment) ?: throw FileNotFoundException()
+                input.use { stream -> staged.outputStream().use { BillFile.copy(requireNotNull(billName), stream, it).mime } }
+            } else {
+                ImageCompressor.writeJpeg(context.contentResolver, attachment, staged)
+                "image/jpeg"
+            }
             synchronized(lock) {
                 val records = read()
                 records.firstOrNull { it.clientId == clientId }?.let { return@synchronized it }
-                val newRecord = InboxRecord(clientId, kind, text, image != null)
-                val photo = imageFile(clientId)
-                if (stagedPhoto != null) {
-                    photo.parentFile?.mkdirs()
-                    check(stagedPhoto.renameTo(photo)) { "无法保存待投递图片。" }
+                val newRecord = InboxRecord(clientId, kind, text, mime)
+                val file = attachmentFile(newRecord)
+                if (staged != null && file != null) {
+                    file.parentFile?.mkdirs()
+                    check(staged.renameTo(file)) { "无法保存待投递附件。" }
                 }
                 try {
                     persist(listOf(newRecord) + records)
                     newRecord
                 } catch (error: Exception) {
-                    photo.delete()
+                    file?.delete()
                     throw error
                 }
             }
         } finally {
-            stagedPhoto?.delete()
+            staged?.delete()
         }
         if (record.status == "pending") schedule(record)
     }
@@ -114,7 +123,11 @@ internal class InboxQueue(private val context: Context) {
         })
     }
 
-    fun imageFile(clientId: String) = File(context.cacheDir, "pending/$clientId.jpg")
+    fun attachmentFile(record: InboxRecord): File? {
+        val extension = if (record.attachmentMime == "image/jpeg") "jpg"
+            else BillFile.entries.find { it.mime == record.attachmentMime }?.extension ?: return null
+        return File(context.cacheDir, "pending/${record.clientId}.$extension")
+    }
 
     private fun schedule(record: InboxRecord) {
         val request = OneTimeWorkRequestBuilder<InboxUploadWorker>()
@@ -151,8 +164,8 @@ internal class InboxQueue(private val context: Context) {
             journal.failWrite(stream)
             throw error
         }
-        val keptImages = kept.filter { it.hasImage && it.status != "sent" }.map { it.clientId }.toSet()
-        records.filter { it.hasImage && it.clientId !in keptImages }.forEach { imageFile(it.clientId).delete() }
+        val keptAttachments = kept.filter { it.attachmentMime != null && it.status != "sent" }.map { it.clientId }.toSet()
+        records.filter { it.attachmentMime != null && it.clientId !in keptAttachments }.forEach { attachmentFile(it)?.delete() }
         changes.postValue(Unit)
     }
 

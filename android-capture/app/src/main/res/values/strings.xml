@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">浅羽随手寄</string>
+    <string name="send_bill">传账单</string>
     <string name="take_meal_photo">拍一餐</string>
     <string name="pick_meal_photo">选图记餐</string>
     <string name="quick_note">随手记一笔</string>

@@ -20,8 +20,8 @@ class InboxUploadWorker(context: Context, params: WorkerParameters) : Worker(con
                 queue.complete(record, error.message ?: "无法读取已保存的口令。")
                 return Result.failure()
             }
-            val image = if (record.hasImage) queue.imageFile(id) else null
-            val outcome = InboxClient.upload(config, id, record.kind, record.text, image)
+            val outcome = InboxClient.upload(config, id, record.kind, record.text,
+                queue.attachmentFile(record), record.attachmentMime)
             if (outcome.retryable && runAttemptCount < MAX_RETRIES) return Result.retry()
             queue.complete(record, outcome.error)
             if (outcome.error == null) Result.success() else Result.failure()

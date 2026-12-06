@@ -20,7 +20,13 @@
         <com.google.android.material.card.MaterialCardView style="@style/Widget.Asaba.Card">
             <LinearLayout style="@style/Widget.Asaba.CardContent">
                 <com.google.android.material.button.MaterialButton
+                    android:id="@+id/send_bill"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/send_bill" />
+                <com.google.android.material.button.MaterialButton
                     android:id="@+id/take_meal_photo"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:text="@string/take_meal_photo" />

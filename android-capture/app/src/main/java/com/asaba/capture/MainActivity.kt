@@ -61,6 +61,14 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) openComposer(uri)
     }
 
+    private val pickBill = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) startActivity(Intent(this, QuickCaptureActivity::class.java).apply {
+            action = Intent.ACTION_VIEW
+            data = uri
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        })
+    }
+
     private val takePicture = registerForActivityResult(object : ActivityResultContracts.TakePicture() {
         override fun createIntent(context: Context, input: Uri): Intent = super.createIntent(context, input).apply {
             clipData = ClipData.newRawUri("camera", input)
@@ -92,6 +100,10 @@ class MainActivity : AppCompatActivity() {
         serverFields.isVisible = savedInstanceState?.getBoolean("serverExpanded") == true
         renderConfig()
 
+        bindButton(R.id.send_bill) {
+            runCatching { pickBill.launch(BillFile.pickerTypes.toTypedArray()) }
+                .onFailure { toast("此设备没有可用的文件选择器。") }
+        }
         bindButton(R.id.take_meal_photo, ::launchCamera)
         bindButton(R.id.pick_meal_photo) {
             runCatching { pickImage.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
@@ -240,6 +252,7 @@ class MainActivity : AppCompatActivity() {
                 val label = when (record.kind) {
                     "expense" -> "消费"
                     "meal" -> "餐食"
+                    "bill" -> "账单"
                     else -> "随手记"
                 }
                 val status = when (record.status) {

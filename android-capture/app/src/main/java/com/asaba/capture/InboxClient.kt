@@ -11,15 +11,17 @@ import javax.net.ssl.SSLException
 internal data class UploadOutcome(val error: String? = null, val retryable: Boolean = false)
 
 internal object InboxClient {
-    fun upload(config: InboxConfig, clientId: String, kind: String, text: String, image: File? = null): UploadOutcome {
+    fun upload(config: InboxConfig, clientId: String, kind: String, text: String, attachment: File? = null,
+        attachmentMime: String? = null): UploadOutcome {
         val payload = JSONObject().put("clientId", clientId).put("kind", kind)
             .put("source", "shortcut").put("text", text)
-        if (image != null) {
+        if (attachmentMime != null) {
+            if (attachment == null) return UploadOutcome("待投递附件已丢失，请重新选择。")
             try {
-                payload.put("imageBase64", Base64.encodeToString(image.readBytes(), Base64.NO_WRAP))
-                    .put("imageMimeType", "image/jpeg")
+                payload.put("imageBase64", Base64.encodeToString(attachment.readBytes(), Base64.NO_WRAP))
+                    .put("imageMimeType", attachmentMime)
             } catch (_: IOException) {
-                return UploadOutcome("待投递图片已丢失，请重新选图。")
+                return UploadOutcome("待投递附件已丢失，请重新选择。")
             }
         }
         val bytes = payload.toString().toByteArray(Charsets.UTF_8)
